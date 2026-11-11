@@ -969,21 +969,23 @@ void ue_context_modification_request(const f1ap_ue_context_mod_req_t *req)
     update_cellGroupConfig(new_CellGroup, UE->uid, UE->capability, &UE->uecap_fs_ids, cell, scc);
   }
 
+  /* 3GPP TS 38.473 Clause 8.3.4: If gNB-DU Configuration Query is present, include CellGroupConfig
+   * (CU requested CellGroupConfig for transparent forwarding), or when SRB/DRB/cap change needs an
+   * RLC update. */
+  const bool query = req->gNB_DU_Configuration_Query != NULL && *req->gNB_DU_Configuration_Query;
+  const bool nrdc_mcg_drb_rel_only = req->drbs_rel_len == 1 && req->srbs_len == 0 && req->drbs_len == 0
+                                     && req->cu_to_du_rrc_info == NULL && req->rrc_container == NULL;
+  const bool has_bearer_or_cap = req->srbs_len > 0 || req->drbs_len > 0 || req->drbs_rel_len > 0 || ue_cap != NULL;
+  const bool include_cgc = query || (has_bearer_or_cap && !nrdc_mcg_drb_rel_only);
 
-   /* 3GPP TS 38.473: include CellGroupConfig in the UEContextModificationResponse when the cell
-   * group was modified (DRB/SRB setup or release), OR when the CU sets gNB-DU-Configuration-Query.
-   * OAI's own CU adds DRBs via UEContextSetup, so it never exercised this path. */
-  bool cellgroup_changed = (req->drbs_len > 0) || (req->srbs_len > 0) || (req->drbs_rel_len > 0);
-  bool cfg_query = (req->gNB_DU_Configuration_Query != NULL && *req->gNB_DU_Configuration_Query);
-  if (cellgroup_changed || cfg_query) {
-    LOG_I(NR_MAC, "UE %04x: including CellGroupConfig in UEContextModificationResponse (cellgroup_changed=%d cfg_query=%d)\n",
-          UE->rnti, cellgroup_changed, cfg_query);
+  if (include_cgc) {
+    LOG_I(NR_MAC, "UE %04x: include CellGroupConfig in DU to CU transfer IE (query %d)\n", UE->rnti, query);
 
     if (UE->reestablish_rlc) {
       update_cellgroup_for_reestablishment(UE, new_CellGroup);
     }
 
-    /* Encode CellGroupConfig for transparent forwarding in the DU to CU transfer IE
+    /* Encode CellGroupConfig for transparent forwarding in the DU to CU trasnfer IE
      * CU will forward these encoded bytes directly to UE without decode/re-encode cycles */
     resp.du_to_cu_rrc_info = calloc_or_fail(1, sizeof(du_to_cu_rrc_information_t));
     resp.du_to_cu_rrc_info->cell_group_config = encode_cellgroup_config(new_CellGroup);
