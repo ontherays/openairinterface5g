@@ -412,7 +412,9 @@ static void ack_reconfig(nr_cell_sched_t *cell, NR_UE_info_t *UE)
   NR_ServingCellConfigCommon_t *scc = cell->common_channels.ServingCellConfigCommon;
   /* clean BWP structures */
   clean_bwp_structures(UE->CellGroup->spCellConfig);
-  configure_UE_BWP(cell, scc, UE, false, NR_SearchSpace__searchSpaceType_PR_common, -1, -1);
+  /* Switch to UE-specific search space so dedicated DL DCI (1_1) can be scheduled
+   * now that the UE has acknowledged receipt of RRCReconfiguration OTA. */
+  configure_UE_BWP(cell, scc, UE, false, NR_SearchSpace__searchSpaceType_PR_ue_Specific, -1, -1);
 }
 
 static bool dlsch_to_schedule(const NR_UE_sched_ctrl_t *sched_ctrl)

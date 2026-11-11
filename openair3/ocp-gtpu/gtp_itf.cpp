@@ -1565,6 +1565,8 @@ static int Gtpv1uHandleGpdu(int h, uint8_t *msgBuf, uint32_t msgBufLen, const st
    * F1 congestion control policy is implemented.*/
   if (!uedata.callBackSDAP && NR_PDCP_PDU_SN > 0 && NR_PDCP_PDU_SN % 5 == 0) {
     int rlc_tx_buffer_space = nr_rlc_get_available_tx_space(ctxt.rntiMaybeUEid, rb_id + 3);
+    if (rlc_tx_buffer_space <= 0)
+      rlc_tx_buffer_space = 6172672;   /* ~6 MB, srsRAN default DBS; 0 makes strict CU-UPs drop all DL (TS 38.425) */
     uint32_t teid = globGtp.te2ue_mapping[ntohl(msgHdr->teid)].outgoing_teid;
     LOG_D(GTPU,
           "DL DATA DELIVERY STATUS TX: ue %lx drb %u nr_pdcp_pdu_sn %u desired_buffer_size %u teid 0x%x\n",
