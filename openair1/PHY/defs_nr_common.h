@@ -17,7 +17,7 @@
 
 #define MAX_NUM_SUBCARRIER_SPACING 5
 #define NR_MAX_OFDM_SYMBOL_SIZE 8192
-
+#define NR_MAX_BLOCK_LENGTH 8448 // TS 38.212 §5.2.2: the maximum code block size is K_cb = 8448
 #define ONE_OVER_SQRT2_Q15 23170
 
 #define NR_MOD_TABLE_SIZE_SHORT 686
@@ -54,6 +54,19 @@
 #define PBCH_MAX_RE_PER_SYMBOL (20 * 12)
 
 #define NR_PUCCH_DMRS_RB 4
+#define MAX_PUCCH0_NID 8
+
+typedef struct {
+  int nb_id;
+  int Nid[MAX_PUCCH0_NID];
+  int lut[MAX_PUCCH0_NID][160][14];
+} NR_PUCCH0_LUT_t;
+
+typedef enum {
+  neither = 0,
+  enable  = 1,
+  disable = 2,
+} pucch_GroupHopping_t;
 
 typedef enum {
   NR_NORMAL = 0,

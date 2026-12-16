@@ -269,29 +269,57 @@ int rrc_gNB_trigger_n2_ho(char *buf, int debug, telnet_printfunc_t prnt)
   return 0;
 }
 
-int force_ul_failure(char *buf, int debug, telnet_printfunc_t prnt)
+int rrc_gNB_trigger_xn_ho(char *buf, int debug, telnet_printfunc_t prnt)
+{
+  UNUSED(debug);
+  if (!RC.nrrrc)
+    ERROR_MSG_RET("no RRC present, cannot trigger Xn HO\n");
+
+  if (!buf)
+    ERROR_MSG_RET("Please provide neighbour PCI and UE id\n");
+
+  char *token = strtok(buf, ",");
+  if (!token)
+    ERROR_MSG_RET("Invalid input. Expected format: neighbour_pci,ueId\n");
+  uint32_t neighbour_pci = strtol(token, NULL, 10);
+
+  token = strtok(NULL, ",");
+  if (!token)
+    ERROR_MSG_RET("Missing UE ID\n");
+  uint32_t ueId = strtol(token, NULL, 10);
+
+  rrc_gNB_ue_context_t *ue_p = rrc_gNB_get_ue_context(RC.nrrrc[0], ueId);
+  if (!ue_p)
+    ERROR_MSG_RET("UE with id %u not found\n", ueId);
+
+  nr_HO_Xn_trigger_telnet(RC.nrrrc[0], neighbour_pci, ue_p->ue_context.rrc_ue_id);
+  prnt("RRC Xn handover triggered for UE %u towards neighbour PCI %u\n", ueId, neighbour_pci);
+  return 0;
+}
+
+int force_link_failure(char *buf, int debug, telnet_printfunc_t prnt)
 {
   UNUSED(debug);
   if (!RC.nrmac)
-    ERROR_MSG_RET("no MAC/RLC present, force_ul_failure failed\n");
+    ERROR_MSG_RET("no MAC/RLC present, force_link_failure failed\n");
   int rnti = fetch_rnti(buf, prnt);
   if (rnti < 0)
     ERROR_MSG_RET("could not identify UE (no UE, no such RNTI, or multiple UEs)\n");
   NR_UE_info_t *UE = find_connected_nr_ue(&RC.nrmac[0]->UE_info, rnti);
-  nr_mac_trigger_ul_failure(&UE->UE_sched_ctrl, UE->current_UL_BWP.scs);
+  nr_mac_trigger_link_failure(UE);
   return 0;
 }
 
 int force_ue_release(char *buf, int debug, telnet_printfunc_t prnt)
 {
-  force_ul_failure(buf, debug, prnt);
   int rnti = fetch_rnti(buf, prnt);
   if (rnti < 0)
     ERROR_MSG_RET("could not identify UE (no UE, no such RNTI, or multiple UEs)\n");
   NR_UE_info_t *UE = find_connected_nr_ue(&RC.nrmac[0]->UE_info, rnti);
-  NR_UE_sched_ctrl_t *sched_ctrl = &UE->UE_sched_ctrl;
-  sched_ctrl->ul_failure_timer = 2;
-  nr_mac_check_ul_failure(RC.nrmac[0], UE->rnti, sched_ctrl);
+  if (!UE)
+    ERROR_MSG_RET("could not identify UE %04x\n", rnti);
+  if (!nr_mac_request_release_ue(RC.nrmac[0], UE))
+    nr_mac_release_ue(RC.nrmac[0], rnti);
   return 0;
 }
 
@@ -439,13 +467,15 @@ static telnetshell_cmddef_t cicmds[] = {
     {"force_reestab", "[rnti(hex,opt)]", trigger_reestab},
     {"get_reestab_count", "[rnti(hex,opt)]", get_reestab_count},
     {"force_ue_release", "[rnti(hex,opt)]", force_ue_release},
-    {"force_ul_failure", "[rnti(hex,opt)]", force_ul_failure},
+    {"force_link_failure", "[rnti(hex,opt)]", force_link_failure},
+    {"force_ul_failure", "[rnti(hex,opt)]", force_link_failure}, /* backward compat alias, TODO cleanup */
     {"trigger_f1_ho", "[rrc_ue_id(int,opt)]", rrc_gNB_trigger_f1_ho},
     {"trigger_f1_ho_pci", "target_pci(uint32_t)[,rrc_ue_id(int,opt)]", rrc_gNB_trigger_f1_ho_pci},
     {"fetch_du_by_ue_id", "[rrc_ue_id(int,opt)]", fetch_du_by_ue_id},
     {"get_current_bwp", "[rnti(hex,opt)]", get_current_bwp},
     {"trigger_bwp_switch", "newBWPId [rnti(hex,opt)]", trigger_bwp_switch},
     {"trigger_n2_ho", "[neighbour_pci(uint32_t),ueId(uint32_t)]", rrc_gNB_trigger_n2_ho},
+    {"trigger_xn_ho", "[neighbour_pci(uint32_t),ueId(uint32_t)]", rrc_gNB_trigger_xn_ho},
     {"set_pusch_target_snr", "[somelongSNR(dec)]", set_pusch_target_snr},
     {"pdu_session_release", "[gNB_ue_ngap_id(int,opt)]", trigger_ngap_pdu_session_release},
     {"", "", NULL},

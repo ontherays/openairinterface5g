@@ -7,6 +7,7 @@
 
 #include <stdint.h>
 #include "PHY/defs_nr_common.h"
+#include "common/utils/time_meas.h"
 
 #define DMRS_MOD_ORDER 2
 /*Precoding matices: W[pmi][antenna_port][layer]*/
@@ -58,21 +59,33 @@ void nr_layer_mapping(int nbCodes,
 */
 void nr_ue_layer_mapping(const c16_t *mod_symbs, const int n_layers, const int n_symbs, c16_t tx_layers[][n_symbs]);
 
-/*!
-\brief This function implements the OFDM front end processor on reception (FEP)
-\param frame_parms Pointer to frame parameters
+/// Demodulates one symbol on every RX antenna: DFT, FFT shift, phase compensation.
+/// @param rxdata per antenna, the first sample of the DFT window
+/// @param rxdataF per antenna, ofdm_symbol_size bins, FFT shifted
+/// @param dft_stats may be NULL
+void nr_symbol_fep(const NR_DL_FRAME_PARMS *frame_parms,
+                   const int slot,
+                   const unsigned char symbol,
+                   const int link_type,
+                   c16_t *rxdata[frame_parms->nb_antennas_rx],
+                   c16_t *rxdataF[frame_parms->nb_antennas_rx],
+                   time_stats_t *dft_stats);
+
+/*! \brief CP removal and FFT of one UL symbol, the output in the fftshifted layout of the N_RB_UL carrier:
+    the band at [0, N_RB_UL * 12), the guard bins after it (the DFT stores its output in that order).
+\param fp Frame parameters
 \param rxdata Pointer to input data in time domain for one frame
-\param rxdataF Pointer to output data in frequency domain for one symbol
+\param rxdataF Pointer to output data in frequency domain for one symbol (ofdm_symbol_size entries)
 \param symbol symbol within slot (0..12/14)
 \param slot Slot number
 \param sample_offset offset within rxdata (points to beginning of symbol)
 */
-int nr_symbol_fep_ul(const NR_DL_FRAME_PARMS *fp,
-                     const c16_t *rxdata,
-                     c16_t *rxdataF,
-                     unsigned char symbol,
-                     unsigned char slot,
-                     int sample_offset);
+void nr_symbol_fep_ul_shifted(const NR_DL_FRAME_PARMS *fp,
+                              const c16_t *rxdata,
+                              c16_t *rxdataF,
+                              unsigned char symbol,
+                              unsigned char slot,
+                              int sample_offset);
 
 /*!
 \brief This function implements the dft transform precoding in PUSCH
@@ -83,14 +96,24 @@ int nr_symbol_fep_ul(const NR_DL_FRAME_PARMS *fp,
 
 void nr_dft(c16_t *z, c16_t *d, uint32_t Msc_PUSCH);
 
-void nr_beam_precoding(c16_t **txdataF,
-                       c16_t **txdataF_BF,
-                       NR_DL_FRAME_PARMS *frame_parms,
-                       int32_t ***beam_weights,
-                       int symbol,
-                       int aa,
-                       int nb_antenna_ports,
-                       int offset);
+/// Modulates one symbol of a slot: phase pre-compensation (none if symbol_rotation is NULL),
+/// IDFT of the FFT shifted bins and the symbol's CP.
+/// @param txdataF the symbol's ofdm_symbol_size bins, FFT shifted, zero from nb_rb * 12 on; the band is
+///        overwritten by the phase pre-compensation
+/// @param txdata get_samples_symbol_duration(fp, slot, symbol, 1) samples
+void nr_ofdm_mod_symbol(const NR_DL_FRAME_PARMS *fp,
+                        const c16_t *symbol_rotation,
+                        int nb_rb,
+                        int slot,
+                        int symbol,
+                        c16_t *txdataF,
+                        c16_t *txdata);
+
+/// PRACH preamble in time: IDFT of dftlen bins (native layout), CP of the last ncp
+/// samples, then the IDFT output repeated.
+/// @param scratch dftlen samples, 32-byte aligned
+/// @param txdata ncp + repetitions * dftlen samples
+void nr_prach_ofdm_mod(const c16_t *prachF, int dftlen, int ncp, int repetitions, c16_t *scratch, c16_t *txdata);
 
 void apply_nr_rotation_TX(const NR_DL_FRAME_PARMS *fp,
                           c16_t *txdataF,
@@ -156,18 +179,19 @@ void nr_layer_precoder_simd(const int n_layers,
                             const int re_cnt,
                             c16_t *txdataF_precoded);
 
-void nr_normal_prefix_mod(c16_t *txdataF,
-                          c16_t *txdata,
-                          uint8_t nsymb,
-                          const NR_DL_FRAME_PARMS *frame_parms,
-                          uint32_t slot,
-                          bool was_symbol_used[NR_SYMBOLS_PER_SLOT]);
+/* OFDM modulation with normal cyclic prefix of the nsymb symbols of a slot. txdataF is in the fftshifted
+   layout of an NR carrier of nbins subcarriers: the band at [0, nbins) of each symbol, entries
+   nbins .. ofdm_symbol_size-1 zero (PHY_ofdm_mod_shifted). txdataF is not modified. */
+void nr_normal_prefix_mod_shifted(c16_t *txdataF,
+                                  c16_t *txdata,
+                                  uint8_t nsymb,
+                                  const NR_DL_FRAME_PARMS *frame_parms,
+                                  uint32_t slot,
+                                  bool was_symbol_used[NR_SYMBOLS_PER_SLOT],
+                                  int nbins);
 
-// FFT shift routines
-void fftshift(const c16_t *in, c16_t *out, int nbins, int fft_size);
+// FFT shift: natural FFT order -> the band of nbins subcarriers at [0, nbins), guard bins after it
 void fftshift_inplace(c16_t *in, int nbins, int fft_size);
-void fftshift_inverse(const c16_t *in, c16_t *out, int nbins, int fft_size);
-void fftshift_inverse_inplace(c16_t *in, int nbins, int fft_size);
 
 /*! \brief Fast 2-port / 2-layer precoder: writes both antenna outputs in one
    pass, exploiting that every 2x2 codebook weight is +/-1 or +/-j times a

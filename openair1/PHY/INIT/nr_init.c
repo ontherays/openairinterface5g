@@ -12,7 +12,6 @@
 #include "PHY/CODING/nrLDPC_coding/nrLDPC_coding_interface.h"
 #include "PHY/CODING/nrPolar_tools/nr_polar_pbch_defs.h"
 #include "PHY/NR_TRANSPORT/nr_transport_proto.h"
-#include "PHY/NR_TRANSPORT/nr_transport_common_proto.h"
 #include "PHY/NR_ESTIMATION/nr_ul_estimation.h"
 #include "openair1/PHY/MODULATION/nr_modulation.h"
 #include "openair1/PHY/defs_RU.h"
@@ -26,6 +25,7 @@
 #include <string.h>
 #include "nfapi/open-nFAPI/fapi/inc/nr_fapi_p5_utils.h"
 #include "nr_phy_common.h"
+#include "PHY/nr_phy_common/inc/nr_prach.h"
 
 #ifdef LDPC_CUDA
 #include "PHY/gpu_compat.h"
@@ -97,9 +97,9 @@ void phy_init_nr_gNB(PHY_VARS_gNB *gNB)
   NR_DL_FRAME_PARMS *const fp       = &gNB->frame_parms;
   nfapi_nr_config_request_scf_t *cfg = &gNB->gNB_config;
   NR_gNB_COMMON *const common_vars = &gNB->common_vars;
-  common_vars->analog_bf = cfg->analog_beamforming_ve.analog_bf_vendor_ext.value;
-  LOG_I(PHY, "L1 configured with%s analog beamforming\n", common_vars->analog_bf ? "" : "out");
-  if (common_vars->analog_bf) {
+  const bool analog_bf = cfg->analog_beamforming_ve.analog_bf_vendor_ext.value;
+  LOG_I(PHY, "L1 configured with%s analog beamforming\n", analog_bf ? "" : "out");
+  if (analog_bf) {
     common_vars->num_beams_period = cfg->analog_beamforming_ve.num_beams_period_vendor_ext.value;
     LOG_I(PHY, "Max number of concurrent beams: %d\n", common_vars->num_beams_period);
   } else
@@ -112,6 +112,19 @@ void phy_init_nr_gNB(PHY_VARS_gNB *gNB)
   AssertFatal(Ptx > 0 && Ptx < 9,"Ptx %d is not supported\n", Ptx);
   AssertFatal(Prx > 0 && Prx < 9,"Prx %d is not supported\n", Prx);
   LOG_D(PHY, "[gNB %d]About to wait for gNB to be configured\n", gNB->Mod_id);
+
+  const nfapi_nr_dbt_pdu_t *dbt_config = &cfg->dbt_config;
+  if (dbt_config->num_dig_beams > 0)
+    common_vars->dbt_lut = calloc_or_fail(NR_MAX_DBT_BEAM_IDX, sizeof(*common_vars->dbt_lut));
+  // beam_idx is arbitrary, not the position in dig_beam_list
+  for (int b = 0; b < dbt_config->num_dig_beams; ++b) {
+    const nfapi_nr_dig_beam_t *beam = &dbt_config->dig_beam_list[b];
+    AssertFatal(beam->beam_idx < NR_MAX_DBT_BEAM_IDX,
+                "DBT beam_idx %u exceeds the supported maximum %d\n",
+                beam->beam_idx,
+                NR_MAX_DBT_BEAM_IDX - 1);
+    common_vars->dbt_lut[beam->beam_idx] = beam;
+  }
 
   while(gNB->configured == 0)
     usleep(10000);
@@ -143,8 +156,11 @@ void phy_init_nr_gNB(PHY_VARS_gNB *gNB)
   /// Transport init necessary for NR synchro
   init_nr_transport(gNB);
 
-  int ret_loader = load_nrLDPC_coding_interface(NULL, &gNB->nrLDPC_coding_interface, 16 * gNB->max_nb_pusch);
-  AssertFatal(ret_loader == 0, "error loading LDPC library\n");
+  // split 7.2: split7_thread() loads it, nested in the xran lifetime, as an offload (AAL) uses xran's DPDK EAL
+  if (!gNB->fhi72_transport) {
+    int ret_loader = load_nrLDPC_coding_interface(NULL, &gNB->nrLDPC_coding_interface, 16 * gNB->max_nb_pusch);
+    AssertFatal(ret_loader == 0, "error loading LDPC library\n");
+  }
 
   init_DLSCH_struct(gNB);
 
@@ -152,23 +168,27 @@ void phy_init_nr_gNB(PHY_VARS_gNB *gNB)
    * RU to copy/recover freq-domain memory from there */
   common_vars->rxdataF = malloc16_clear(Prx * sizeof(*common_vars->rxdataF));
 
+  common_vars->num_tx_bb = nr_get_num_tx_bb(cfg);
+
   /* beam_id array is common for tx and rx so the max number of both is taken */
-  const unsigned int num_antenna_ports = max(Ptx, Prx);
-  if (cfg->analog_beamforming_ve.analog_bf_vendor_ext.value) {
+  const unsigned int num_antenna_ports = max(common_vars->num_tx_bb, Prx);
+  if (analog_bf) {
     common_vars->beam_id = (uint16_t **)malloc16(fp->slots_per_frame * fp->symbols_per_slot * sizeof(*common_vars->beam_id));
     for (int i = 0; i < fp->slots_per_frame * fp->symbols_per_slot; i++)
       common_vars->beam_id[i] = (uint16_t *)malloc16_clear(num_antenna_ports * sizeof(**common_vars->beam_id));
   }
 
-  common_vars->txdataF = (c16_t **)malloc16_clear(Ptx * sizeof(*common_vars->txdataF));
-  for (int j = 0; j < Ptx; j++)
+  common_vars->txdataF = (c16_t **)malloc16_clear(common_vars->num_tx_bb * sizeof(*common_vars->txdataF));
+  for (int j = 0; j < common_vars->num_tx_bb; j++)
     common_vars->txdataF[j] = (c16_t *)malloc16_clear(fp->samples_per_slot_wCP * sizeof(**common_vars->txdataF));
+  if (common_vars->dbt_lut)
+    common_vars->csirs_scratch = malloc16_clear(Ptx * fp->samples_per_slot_wCP * sizeof(*common_vars->csirs_scratch));
 
   // PRACH
   init_nr_prach(gNB);
 
   int N_RB_UL = cfg->carrier_config.ul_grid_size[cfg->ssb_config.scs_common.value].value;
-  int n_buf = Prx*max_ul_mimo_layers;
+  int n_buf = Prx * max_ul_mimo_layers;
 
   int nb_re_pusch = N_RB_UL * NR_NB_SC_PER_RB;
   int nb_re_pusch2 = ceil_mod(nb_re_pusch, 16);
@@ -185,17 +205,16 @@ void phy_init_nr_gNB(PHY_VARS_gNB *gNB)
     for (int i = 0; i < max_ul_mimo_layers; i++) {
       pusch->rxdataF_comp[i] = (c16_t *)malloc16_clear(sizeof(**pusch->rxdataF_comp) * nb_re_pusch2 * fp->symbols_per_slot);
     }
+    int max_size = nr_max_coded_bits(N_RB_UL, fp->symbols_per_slot, max_ul_mimo_layers);
 #ifdef LDPC_CUDA
-    // 144 segments 8448*3 coded bits per segment
-    pusch->ulsch_llrs = gpuHostAlloc_or_fail((144 * 3 * 8448) * sizeof(int16_t), gpuHostAllocMapped);
+    pusch->ulsch_llrs = gpuHostAlloc_or_fail(max_size * sizeof(int16_t), gpuHostAllocMapped);
     pusch->llr_dev = gpuHostGetDevicePointer_or_fail(pusch->ulsch_llrs);
 #else
-    pusch->ulsch_llrs = (int16_t *)malloc16_clear((144 * 3 * 8448) * sizeof(int16_t)); // 144 segments 3*8448 coded bits per segment
+    pusch->ulsch_llrs = (int16_t *)malloc16_clear(max_size * sizeof(int16_t));
 #endif
-    // TODO refine the size
-    pusch->ack_llrs = (int16_t *)malloc16_clear((144 * 3 * 8448) * sizeof(int16_t));
-    pusch->csi1_llrs = (int16_t *)malloc16_clear((144 * 3 * 8448) * sizeof(int16_t));
-    pusch->csi2_llrs = (int16_t *)malloc16_clear((144 * 3 * 8448) * sizeof(int16_t));
+    pusch->ack_llrs = (int16_t *)malloc16_clear(max_size * sizeof(int16_t));
+    pusch->csi1_llrs = (int16_t *)malloc16_clear(max_size * sizeof(int16_t));
+    pusch->csi2_llrs = (int16_t *)malloc16_clear(max_size * sizeof(int16_t));
     pusch->ul_valid_re_per_slot = (int16_t *)malloc16_clear(sizeof(int16_t) * fp->symbols_per_slot);
   } // ulsch_id
 }
@@ -225,10 +244,12 @@ void phy_free_nr_gNB(PHY_VARS_gNB *gNB)
   }
   free_and_zero(common_vars->beam_id);
 
-  for (int i = 0; i < gNB->frame_parms.nb_antennas_tx; i++) {
+  for (int i = 0; i < common_vars->num_tx_bb; i++) {
     free_and_zero(common_vars->txdataF[i]);
   }
   free_and_zero(common_vars->txdataF);
+  free_and_zero(common_vars->csirs_scratch);
+  free_and_zero(common_vars->dbt_lut);
 
   /* Do NOT free per-antenna txdataF/rxdataF: the gNB gets a pointer to the
    * RU's txdataF/rxdataF, and the RU will free that */
@@ -333,7 +354,7 @@ void nr_phy_config_request_sim(PHY_VARS_gNB *gNB,
 void nr_phy_config_request(NR_PHY_Config_t *phy_config)
 {
   uint8_t Mod_id = 0;
-  uint8_t short_sequence, num_sequences, rootSequenceIndex, fd_occasion;
+  uint8_t short_sequence, num_sequences, fd_occasion;
   NR_DL_FRAME_PARMS *fp = &RC.gNB[Mod_id]->frame_parms;
   nfapi_nr_config_request_scf_t *gNB_config = &RC.gNB[Mod_id]->gNB_config;
 
@@ -369,7 +390,7 @@ void nr_phy_config_request(NR_PHY_Config_t *phy_config)
   short_sequence = prach_config->prach_sequence_length.value;
 //  for(fd_occasion = 0; fd_occasion <= prach_config->num_prach_fd_occasions.value ; fd_occasion) { // TODO Need to handle for msg1-fdm > 1
   num_sequences = prach_config->num_prach_fd_occasions_list[fd_occasion].num_root_sequences.value;
-  rootSequenceIndex = prach_config->num_prach_fd_occasions_list[fd_occasion].prach_root_sequence_index.value;
+  const uint16_t rootSequenceIndex = prach_config->num_prach_fd_occasions_list[fd_occasion].prach_root_sequence_index.value;
 
   compute_nr_prach_seq(short_sequence, num_sequences, rootSequenceIndex, RC.gNB[Mod_id]->X_u);
 //  }
@@ -431,7 +452,9 @@ void init_nr_transport(PHY_VARS_gNB *gNB)
     nb_ul_slots_period = fp->slots_per_frame;
 
   int buffer_ul_slots; // the UL channels are scheduled sl_ahead before they are transmitted
-  int slot_ahead = gNB->if_inst ? gNB->if_inst->sl_ahead : 6;
+  // sl_ahead is a RU property. we should not base off this here.
+  int slot_ahead = RC.ru ? RC.ru[0]->sl_ahead : 6;
+  DevAssert(slot_ahead > 0);
   if (slot_ahead > nb_slots_per_period)
     buffer_ul_slots = nb_ul_slots_period + (slot_ahead - nb_slots_per_period);
   else

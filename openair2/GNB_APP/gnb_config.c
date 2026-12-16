@@ -263,7 +263,8 @@ void fill_scc_sim(NR_ServingCellConfigCommon_t *scc, uint64_t *ssb_bitmap, int N
       tdd_UL_DL_Config->pattern1.dl_UL_TransmissionPeriodicity = NR_TDD_UL_DL_Pattern__dl_UL_TransmissionPeriodicity_ms10;
       break;
     case 1 :
-      *frequencyInfoDL->absoluteFrequencySSB = 641032;
+      // SSB on RBs 33..52; carriers narrower than that get it on RBs 2..21
+      *frequencyInfoDL->absoluteFrequencySSB = N_RB_DL < 53 ? 640288 : 641032;
       *frequencyInfoDL->frequencyBandList.list.array[0] = 78;
       frequencyInfoDL->absoluteFrequencyPointA = 640000;
       tdd_UL_DL_Config->pattern1.dl_UL_TransmissionPeriodicity = NR_TDD_UL_DL_Pattern__dl_UL_TransmissionPeriodicity_ms5;
@@ -739,6 +740,37 @@ void RCconfig_nr_prs(void)
   }
 }
 
+static nr_mac_prs_config_t *get_l1_prs_config(void)
+{
+  if (RC.nb_nr_L1_inst == 0 || RC.gNB == NULL || RC.gNB[0]->prs_vars.NumPRSResources == 0) {
+    LOG_I(GNB_APP, "No L1 PRS configuration: PRS cannot be reported over NRPPa\n");
+    return NULL;
+  }
+  const NR_gNB_PRS *prs = &RC.gNB[0]->prs_vars;
+  AssertFatal(prs->NumPRSResources <= NR_MAC_MAX_PRS_RESOURCES, "Too many PRS resources (%d)\n", prs->NumPRSResources);
+
+  const prs_config_t *c = &prs->prs_cfg[0];
+  nr_mac_prs_config_t *out = calloc_or_fail(1, sizeof(*out));
+  out->period = c->PRSResourceSetPeriod[0];
+  out->offset = c->PRSResourceSetPeriod[1];
+  out->num_rb = c->NumRB;
+  out->rb_offset = c->RBOffset;
+  out->comb_size = c->CombSize;
+  out->repetition = c->PRSResourceRepetition;
+  out->time_gap = c->PRSResourceTimeGap;
+  out->num_prs_resources = prs->NumPRSResources;
+  for (int k = 0; k < prs->NumPRSResources; k++) {
+    const prs_config_t *rc = &prs->prs_cfg[k];
+    nr_mac_prs_resource_t *r = &out->resource[k];
+    r->sequence_id = rc->NPRSID;
+    r->re_offset = rc->REOffset;
+    r->slot_offset = rc->PRSResourceOffset;
+    r->symbol_start = rc->SymbolStart;
+    r->num_symbols = rc->NumPRSSymbols;
+  }
+  return out;
+}
+
 #define ALL_SYMBOLS_TAKEN 0x3FFF
 
 /**
@@ -855,6 +887,11 @@ void RCconfig_NR_L1(void)
                   MACRLC_BF_METHOD " \"das\" is not supported with a split L1, the beam indices come from the VNF\n");
       if (gNB->enable_analog_das)
         LOG_I(NR_PHY, "L1 configured for a distributed antenna system (DAS)\n");
+      const char *mimo_rx = *gpd(params, np, L1_PUSCH_MIMO_RX)->strptr;
+      const int rx = nr_pusch_mimo_rx_from_str(mimo_rx);
+      AssertFatal(rx >= 0, "%s = \"%s\": must be lbest, mmse or ml\n", L1_PUSCH_MIMO_RX, mimo_rx);
+      gNB->pusch_mimo_rx = rx;
+      LOG_I(NR_PHY, "2-layer PUSCH receiver: %s\n", mimo_rx);
       // Midhaul configuration
       if (strcmp(*gpd(params, np, L1_TRANSPORT_N_PREFERENCE)->strptr, "local_mac") == 0) {
         // do nothing
@@ -1257,9 +1294,15 @@ void config_rlc(configmodule_interface_t *cfg, nr_rlc_configuration_t *rlc_confi
 
 static void config_pdcp(configmodule_interface_t *cfg, nr_pdcp_configuration_t *pdcp_config)
 {
+  /* global configuration */
+  paramdef_t pdcp_global_params[] = NR_PDCP_GLOBALPARAMS_DESC;
+  int ret = config_get(cfg, pdcp_global_params, sizeofArray(pdcp_global_params), CONFIG_STRING_NR_PDCP);
+  AssertFatal(ret >= 0, "problem reading NR PDCP configuration from configuration file\n");
+  pdcp_config->max_count = *gpd(pdcp_global_params, sizeofArray(pdcp_global_params), CONFIG_NR_PDCP_MAX_COUNT)->uptr;
+
   /* DRB configuration */
   paramdef_t pdcp_params[] = NR_PDCP_DRB_GLOBALPARAMS_DESC;
-  int ret = config_get(cfg, pdcp_params, sizeofArray(pdcp_params), CONFIG_STRING_NR_PDCP_DRB);
+  ret = config_get(cfg, pdcp_params, sizeofArray(pdcp_params), CONFIG_STRING_NR_PDCP_DRB);
   AssertFatal(ret >= 0, "problem reading NR PDCP configuration from configuration file\n");
 
   pdcp_config->drb.sn_size = config_get_processedint(cfg, &pdcp_params[CONFIG_NR_PDCP_DRB_SN_SIZE_IDX]);
@@ -1493,9 +1536,18 @@ static double complex **read_dbt_from_config(const char *prefix,
 }
 
 /* a beam ID names at most one digital beam table entry, otherwise the entry a given
- * ssb_beams value resolves to would depend on the row order */
-static void check_dbt_beam_ids_unique(const nr_beam_table_t *bt)
+ * ssb_beams value resolves to would depend on the row order; L1 looks the IDs up in a
+ * table of NR_MAX_DBT_BEAM_IDX entries */
+static void check_dbt_beam_ids(const nr_beam_table_t *bt)
 {
+  for (int b = 0; b < bt->num_beams; b++) {
+    const int id = bt->beam_ids ? bt->beam_ids[b] : b;
+    AssertFatal(id < NR_MAX_DBT_BEAM_IDX,
+                "digital beam table row %d has beam ID %d, the maximum supported is %d\n",
+                b,
+                id,
+                NR_MAX_DBT_BEAM_IDX - 1);
+  }
   if (!bt->beam_ids) // no explicit IDs: the row number is the ID, unique by construction
     return;
   for (int a = 0; a < bt->num_beams; a++)
@@ -1561,13 +1613,28 @@ static nr_mac_config_t get_mac_config(configmodule_interface_t *cfg,
         config.pdsch_AntennaPorts.XP,
         config.pusch_AntennaPorts);
 
-  config.minRXTXTIME = *gnb_p[GNB_MINRXTXTIME_IDX].iptr;
-  LOG_I(GNB_APP, "minTXRXTIME %d\n", config.minRXTXTIME);
+  int minRXTXTIME = *gnb_p[GNB_MINRXTXTIME_IDX].iptr;
+  int k1 = *gnb_p[GNB_MIN_K1_IDX].iptr;
+  if (k1 >= 0) {
+    AssertFatal(k1 >= minRXTXTIME, "Invalid K1 %d! It shouldn't be lower than minRXTXTIME %d\n", k1, minRXTXTIME);
+    config.min_k1 = k1;
+  } else {
+    config.min_k1 = minRXTXTIME;
+  }
+  int k2 = *gnb_p[GNB_MIN_K2_IDX].iptr;
+  if (k2 >= 0) {
+    AssertFatal(k2 >= minRXTXTIME, "Invalid K2 %d! It shouldn't be lower than minRXTXTIME %d\n", k2, minRXTXTIME);
+    config.min_k2 = k2;
+  } else {
+    config.min_k2 = minRXTXTIME;
+  }
+  LOG_I(GNB_APP, "minTXRXTIME %d min_k1 %d min_k2 %d\n", minRXTXTIME, config.min_k1, config.min_k2);
   config.do_TCI = *gnb_p[GNB_DO_TCI_IDX].iptr;
   config.do_CSIRS = *gnb_p[GNB_DO_CSIRS_IDX].iptr;
   const char *srs_type_s = *gnb_p[GNB_DO_SRS_IDX].strptr;
   config.do_SRS = config_get_processedint(cfg, &gnb_p[GNB_DO_SRS_IDX]);
   config.max_num_rsrp = *gnb_p[GNB_LIMIT_RSRP_REPORT_IDX].iptr;
+  AssertFatal(config.max_num_rsrp <= 4, "Invalid value %d for max number of RSRP (can't be more than 4\n", config.max_num_rsrp);
   const char *report_type_s = *gnb_p[GNB_CONFIG_REP_IDX].strptr;
   config.report_type = config_get_processedint(cfg, &gnb_p[GNB_CONFIG_REP_IDX]);
   config.force_256qam_off = *gnb_p[GNB_FORCE256QAMOFF_IDX].iptr;
@@ -1624,6 +1691,7 @@ static nr_mac_config_t get_mac_config(configmodule_interface_t *cfg,
   config.timer_config.sr_ProhibitTimer_v1700 = *timer_p[GNB_TIMERS_SR_PROHIBIT_TIMER_V1700_IDX].iptr;
   config.timer_config.t300 = *timer_p[GNB_TIMERS_T300_IDX].iptr;
   config.timer_config.t301 = *timer_p[GNB_TIMERS_T301_IDX].iptr;
+  config.timer_config.t304 = *timer_p[GNB_TIMERS_T304_IDX].iptr;
   config.timer_config.t310 = *timer_p[GNB_TIMERS_T310_IDX].iptr;
   config.timer_config.n310 = *timer_p[GNB_TIMERS_N310_IDX].iptr;
   config.timer_config.t311 = *timer_p[GNB_TIMERS_T311_IDX].iptr;
@@ -1631,12 +1699,13 @@ static nr_mac_config_t get_mac_config(configmodule_interface_t *cfg,
   config.timer_config.t319 = *timer_p[GNB_TIMERS_T319_IDX].iptr;
   LOG_I(GNB_APP,
         "sr_ProhibitTimer %d, sr_TransMax %d, sr_ProhibitTimer_v1700 %d, "
-        "t300 %d, t301 %d, t310 %d, n310 %d, t311 %d, n311 %d, t319 %d\n",
+        "t300 %d, t301 %d, t304 %d, t310 %d, n310 %d, t311 %d, n311 %d, t319 %d\n",
         config.timer_config.sr_ProhibitTimer,
         config.timer_config.sr_TransMax,
         config.timer_config.sr_ProhibitTimer_v1700,
         config.timer_config.t300,
         config.timer_config.t301,
+        config.timer_config.t304,
         config.timer_config.t310,
         config.timer_config.n310,
         config.timer_config.t311,
@@ -1682,7 +1751,7 @@ static nr_mac_config_t get_mac_config(configmodule_interface_t *cfg,
   }
   const bool have_dbt = config.bt.num_beams > 0;
   if (have_dbt)
-    check_dbt_beam_ids_unique(&config.bt);
+    check_dbt_beam_ids(&config.bt);
 
   // config_get_processedint() takes only paramdef_t *, so cast const away
   paramdef_t *p_bf = (paramdef_t *)gpd(macrlc_p, macrlc_np, MACRLC_BF_METHOD);
@@ -1723,11 +1792,6 @@ static nr_mac_config_t get_mac_config(configmodule_interface_t *cfg,
     default:
       AssertFatal(false, "unhandled " MACRLC_BF_METHOD " %d\n", config.beam_config.bf_method);
   }
-  /* Only Aerial applies a digital beam table. The table does reach a native L1, over
-   * P5 or directly, but nr_feptx_prec() copies the samples through instead of
-   * precoding them, so the weights would silently have no effect. */
-  AssertFatal(!have_dbt || NFAPI_MODE == NFAPI_MODE_AERIAL,
-              "a digital beam table is only supported with Aerial, the native L1 does not apply the weights\n");
   /* An nFAPI PNF has no MACRLCs section, so RCconfig_NR_L1() cannot derive DAS there
    * and the split L1 would silently run without it. Beam IDs meant for the RU or the
    * fronthaul do travel in every FAPI PDU, so predefined without a table is fine. */
@@ -1992,6 +2056,7 @@ void RCconfig_nr_macrlc(configmodule_interface_t *cfg)
 
   }
   nrmac->positioning_config = RCconfig_nr_positioning();
+  nrmac->prs_config = get_l1_prs_config();
 
   // Transport related parameters we only read from the first MACRLC instance
   macrlc_p = MacRLC_ParamList.paramarray[0];

@@ -12,12 +12,13 @@
 #include "openair2/F1AP/lib/f1ap_ue_context.h"
 #include "openair2/F1AP/f1ap_common.h"
 #include "openair2/LAYER2/nr_rlc/nr_rlc_oai_api.h"
+#include "openair2/NRUP/nr_up_du.h"
 #include "openair3/ocp-gtpu/gtp_itf.h"
 
 static NR_UE_info_t *nrdc_create_new_UE(gNB_MAC_INST *mac, nr_cell_sched_t *cell, uint32_t cu_id, const NR_CG_ConfigInfo_t *cgci)
 {
   rnti_t rnti;
-  bool found = nr_mac_get_new_rnti(&mac->UE_info, &rnti);
+  bool found = nr_mac_get_new_rnti(&mac->UE_info, cell->common_channels.ServingCellConfigCommon, &rnti);
   if (!found)
     return NULL;
 
@@ -36,7 +37,7 @@ static NR_UE_info_t *nrdc_create_new_UE(gNB_MAC_INST *mac, nr_cell_sched_t *cell
   int ssb_index = get_ssbidx_from_beam(cell, UE->UE_beam_index);
   UE->uecap_fs_ids = feature_set_ids_handler(cap, scc->downlinkConfigCommon->frequencyInfoDL, NR_DC);
   NR_CellGroupConfig_t *cellGroupConfig = get_default_secondaryCellGroup(scc, cap, &UE->uecap_fs_ids, 1, 1, &cell->radio_config, cell, UE->uid, ssb_index);
-  cellGroupConfig->spCellConfig->reconfigurationWithSync = get_reconfiguration_with_sync(UE->rnti, UE->uid, scc, mac->frame);
+  cellGroupConfig->spCellConfig->reconfigurationWithSync = get_reconfiguration_with_sync(UE->rnti, UE->uid, cell, mac->frame);
   UE->capability = cap;
   UE->local_bwp_id = 1; // get_default_secondaryCellGroup sets 1st active BWP as 1
 
@@ -162,6 +163,7 @@ void nrdc_ue_context_modification_request(const f1ap_ue_context_mod_req_t *req)
   nr_mac_remove_lcid(&UE->UE_sched_ctrl, lcid);
   nr_rlc_release_entity(UE->rnti, lcid);
   newGtpuDeleteOneTunnel(f1inst, UE->rnti, drb_id);
+  nr_up_release_drb(UE->rnti, drb_id);
 
   /* remove the RLC from UE->CellGroup->rlc_BearerToAddModList */
   NR_CellGroupConfig_t *cellGroupConfig = UE->CellGroup;
@@ -188,7 +190,7 @@ void nrdc_ue_context_modification_request(const f1ap_ue_context_mod_req_t *req)
     }
   };
 
-  resp.du_to_cu_rrc_info = calloc_or_fail(1, sizeof(du_to_cu_rrc_information_t));
+  resp.du_to_cu_rrc_info = calloc_or_fail(1, sizeof(*resp.du_to_cu_rrc_info));
   resp.du_to_cu_rrc_info->cell_group_config = encode_cellgroup_config(&cell_group);
 
   NR_SCHED_UNLOCK(&mac->sched_lock);

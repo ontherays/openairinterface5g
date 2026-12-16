@@ -14,7 +14,7 @@
 
 /* Definitions according to 3GPP TS 38.463 */
 #define E1AP_MAX_NUM_TRANSAC_IDS 4
-#define E1AP_MAX_NUM_PLMNS 4
+#define E1AP_MAX_NUM_PLMNS 12
 #define E1AP_MAX_NUM_CELL_GROUPS 4
 #define E1AP_MAX_NUM_QOS_FLOWS 64
 #define E1AP_MAX_NUM_DRBS 32
@@ -396,6 +396,8 @@ typedef struct DRB_nGRAN_to_modify_s {
   // Flow Mapping Information (O) (clause 9.3.1.25, 9.3.1.26)
   int numQosFlowsMod;
   qos_flow_to_setup_t qosFlows[E1AP_MAX_NUM_QOS_FLOWS];
+  // PDCP COUNT Reset (O) (extension, from release 17)
+  bool pdcp_count_reset;
 } DRB_nGRAN_to_mod_t;
 
 /* DRB To Remove Item (NG-RAN) clause 9.3.1.11 */
@@ -700,5 +702,27 @@ typedef struct e1ap_bearer_mod_confirm_s {
   uint32_t gNB_cu_cp_ue_id;
   uint32_t gNB_cu_up_ue_id;
 } e1ap_bearer_mod_confirm_t;
+
+typedef struct {
+  long sessionId;
+  bool active;
+} e1ap_pdu_session_activity_item_t;
+
+/** Bearer Context Inactivity Notification (9.2.2.12 / §8.3.6 3GPP TS 38.463)
+ * gNB-CU-UP -> gNB-CU-CP. */
+typedef struct e1ap_bearer_context_inactivity_notification_s {
+  uint32_t gNB_cu_cp_ue_id;
+  uint32_t gNB_cu_up_ue_id;
+  // ActivityInformation CHOICE (M): PDU Session Resource Activity List
+  int numPDUSessionActivity;
+  e1ap_pdu_session_activity_item_t *pduSessionActivity;
+} e1ap_bearer_context_inactivity_notification_t;
+
+/** DL Data Notification (TS 38.463 clause 9.2.2.13 / 8.3.7)
+ * gNB-CU-UP -> gNB-CU-CP */
+typedef struct e1ap_dl_data_notification_s {
+  uint32_t gNB_cu_cp_ue_id;
+  uint32_t gNB_cu_up_ue_id;
+} e1ap_dl_data_notification_t;
 
 #endif /* E1AP_MESSAGES_TYPES_H */

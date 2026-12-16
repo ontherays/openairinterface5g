@@ -8,12 +8,14 @@
 
 #include "nr_dlsch.h"
 #include "nr_dci.h"
-#include "nr_sch_dmrs.h"
+#include "nr_dbt.h"
+#include "PHY/nr_phy_common/inc/nr_sch_dmrs.h"
 #include "PHY/MODULATION/nr_modulation.h"
+#include "PHY/NR_REFSIG/nr_refsig.h"
 #include "PHY/NR_REFSIG/dmrs_nr.h"
 #include "PHY/NR_REFSIG/ptrs_nr.h"
 #include "common/utils/nr/nr_common.h"
-#include "PHY/NR_TRANSPORT/nr_transport_common_proto.h"
+#include "PHY/nr_phy_common/inc/nr_phy_common.h"
 #include "PHY/nr_phy_common/inc/nr_phy_meas.h"
 #include "executables/softmodem-common.h"
 #include "SCHED_NR/sched_nr.h"
@@ -276,7 +278,7 @@ static inline int dmrs_case00(c16_t *output,
   return in - txl;
 }
 
-static inline int no_ptrs_dmrs_case(c16_t *output, c16_t *txl, const int amp, const int sz)
+static inline int no_ptrs_dmrs_csi_case(c16_t *output, c16_t *txl, const int amp, const int sz)
 {
   // Loop Over SCs:
   int i = 0;
@@ -307,6 +309,39 @@ static inline int no_ptrs_dmrs_case(c16_t *output, c16_t *txl, const int amp, co
   return sz;
 }
 
+static inline int csi_rm_case(c16_t *output,
+                              c16_t *txl,
+                              const freq_alloc_bitmap_t *freq_alloc,
+                              const int amp,
+                              int symbol_sz,
+                              uint32_t symbol_bitmap,
+                              const nfapi_nr_dl_tti_pdsch_pdu_rel15_t *rel15)
+{
+  uint32_t csi_even = symbol_bitmap & 0xfff;
+  uint32_t csi_odd  = (symbol_bitmap >> 16) & 0xfff;
+  c16_t *in = txl;
+  int pos = freq_alloc->first_rb;
+  int block_start, block_end;
+  while (find_next_rb_block(freq_alloc->bitmap, rel15->BWPSize, &pos, &block_start, &block_end)) {
+    for (int rb = block_start; rb <= block_end; rb++) {
+      uint32_t csi_map = (rb % 2 == 0) ? csi_even : csi_odd;
+      int start_sc = get_block_start_sc(rb, rel15->BWPStart, symbol_sz);
+      if (csi_map == 0) {
+        in += no_ptrs_dmrs_csi_case(output + start_sc, in, amp, NR_NB_SC_PER_RB);
+      } else {
+        for (int re = 0; re < NR_NB_SC_PER_RB; re++) {
+          if (!((csi_map >> re) & 1)) {
+            int k = (start_sc + re) % symbol_sz;
+            output[k] = c16mulRealShift(*in++, amp, 15);
+          }
+        }
+      }
+    }
+  }
+  return in - txl;
+}
+
+
 static inline void neg_dmrs(c16_t *in, c16_t *out, int sz)
 {
   for (int i = 0; i < sz; i++)
@@ -327,6 +362,7 @@ static inline void do_onelayer(NR_DL_FRAME_PARMS *frame_parms,
                                int amp,
                                int16_t amp_dmrs,
                                int l_prime,
+                               uint32_t csi_res_bitmap,
                                nfapi_nr_dmrs_type_e dmrs_Type,
                                c16_t *dmrs_start)
 {
@@ -401,19 +437,13 @@ static inline void do_onelayer(NR_DL_FRAME_PARMS *frame_parms,
           AssertFatal(false, "rel15->numDmrsCdmGrpsNoData is %d\n", rel15->numDmrsCdmGrpsNoData);
       }
     } else {
-      txl += dmrs_case00(output,
-                         txl,
-                         dmrs_start,
-                         freq_alloc,
-                         amp_dmrs,
-                         amp,
-                         dmrs_port,
-                         dmrs_Type,
-                         symbol_sz,
-                         l_prime,
-                         rel15);
-    } // generic DMRS case
-  } else { // no PTRS or DMRS in this symbol
+      // generic DMRS case
+      txl += dmrs_case00(output, txl, dmrs_start, freq_alloc, amp_dmrs, amp, dmrs_port, dmrs_Type, symbol_sz, l_prime, rel15);
+    }
+  } else if (csi_res_bitmap) {
+    // to rate match around CSI-RS
+    txl += csi_rm_case(output, txl, freq_alloc, amp, symbol_sz, csi_res_bitmap, rel15);
+  } else { // no CSI-RS no PTRS or DMRS in this symbol
     int pos = 0;
     int block_start, block_end;
     while (find_next_rb_block(freq_alloc->bitmap, rel15->BWPSize, &pos, &block_start, &block_end)) {
@@ -421,7 +451,7 @@ static inline void do_onelayer(NR_DL_FRAME_PARMS *frame_parms,
       int nb_rb = block_end - block_start + 1;
       int start_sc = get_block_start_sc(start_rb, rel15->BWPStart, symbol_sz);
       const int sz = nb_rb * NR_NB_SC_PER_RB;
-      txl += no_ptrs_dmrs_case(output + start_sc, txl, amp, sz);
+      txl += no_ptrs_dmrs_csi_case(output + start_sc, txl, amp, sz);
     }
   } // no DMRS/PTRS in symbol
   return;
@@ -833,9 +863,10 @@ typedef struct pdschSymbolProc_s {
   unsigned int n_ptrs;
   uint16_t *ant_to_map;
   unsigned int re_beginning_of_symbol[14];
+  unsigned int csi_res_bitmap[14];
   c16_t *tx_layers[4];
-  time_stats_t dlsch_resource_mapping_stats;
-  time_stats_t dlsch_precoding_stats;
+  time_single_t dlsch_resource_mapping_stats;
+  time_single_t dlsch_precoding_stats;
 } pdschSymbolProc_t;
 
 static void nr_pdsch_symbol_processing(void *arg)
@@ -860,7 +891,7 @@ static void nr_pdsch_symbol_processing(void *arg)
   const int symb_offset = (slot % frame_parms->slots_per_subframe) * frame_parms->symbols_per_slot;
 
   for (int l_symbol = rdata->startSymbol; l_symbol < rdata->startSymbol + rdata->numSymbols; l_symbol++) {
-    start_meas(&rdata->dlsch_resource_mapping_stats);
+    start_single_meas(&rdata->dlsch_resource_mapping_stats);
     int l_prime = 0; // single symbol layer 0
     int l_overline = get_l0(rel15->dlDmrsSymbPos);
 
@@ -905,12 +936,13 @@ static void nr_pdsch_symbol_processing(void *arg)
                   gNB->TX_AMP,
                   min((double)gNB->TX_AMP * sqrt(rel15->numDmrsCdmGrpsNoData), INT16_MAX),
                   l_prime,
+                  rdata->csi_res_bitmap[l_symbol],
                   rel15->dmrsConfigType,
                   mod_dmrs + dmrs_idx);
     } // layer loop
-    stop_meas(&rdata->dlsch_resource_mapping_stats);
+    stop_single_meas(&rdata->dlsch_resource_mapping_stats);
 
-    start_meas(&rdata->dlsch_precoding_stats);
+    start_single_meas(&rdata->dlsch_precoding_stats);
     /* The dispatch below is a chain of mutually exclusive branches spliced together with
        #ifdef, and the `else` before the generic loop is unbraced because the chain needs
        it that way. That makes it possible for a statement inserted in the wrong place to
@@ -922,6 +954,35 @@ static void nr_pdsch_symbol_processing(void *arg)
     const size_t txdataF_offset_per_symbol = l_symbol * symbol_sz;
     const uint16_t num_log_ports =
         rel15->param_v4.numberCodewords ? rel15->param_v4.spatialStreamsCw[0].numSpatialStreamIndices : 0;
+    // with a digital beam table, precoding and beamforming in one step, from the layers onto the TXRUs;
+    // nr_dbt_beamform() also applies the phase compensation
+    const nfapi_nr_tx_precoding_and_beamforming_t *pb = &rel15->precodingAndBeamforming;
+    if (nr_dbt_pdu(&gNB->common_vars, pb)) {
+      const int pmi = pb->prgs_list[0].pm_idx;
+      const nfapi_nr_pm_pdu_t *pm = pmi ? &gNB->gNB_config.pmi_list.pmi_pdu[pmi - 1] : NULL; // pmi 0 is identity matrix
+      AssertFatal(!pm || pm->pm_idx == pmi, "PMI %d doesn't match to the one in precoding matrix %d\n", pmi, pm->pm_idx);
+      int pos = 0;
+      int block_start, block_end;
+      while (find_next_rb_block(freq_alloc->bitmap, rel15->BWPSize, &pos, &block_start, &block_end)) {
+        const int start_sc = get_block_start_sc(block_start, rel15->BWPStart, symbol_sz);
+        const c16_t *in[rel15->nrOfLayers];
+        for (int layer = 0; layer < rel15->nrOfLayers; layer++)
+          in[layer] = txdataF_precoding[layer] + start_sc;
+        nr_dbt_beamform(gNB,
+                        pb,
+                        pm,
+                        num_log_ports,
+                        rel15->nrOfLayers,
+                        slot,
+                        l_symbol,
+                        rel15->BWPStart + freq_alloc->first_rb,
+                        rel15->BWPStart + block_start,
+                        block_end - block_start + 1,
+                        in);
+      }
+      stop_single_meas(&rdata->dlsch_precoding_stats);
+      continue;
+    }
     // 2 ports / 2 layers: precode both antennas in one pass (radix-2 butterfly),
     // on targets where it is a win (see NR_PDSCH_2X2_FASTPATH). Otherwise, and
     // for 4-port/2-layer (num_log_ports==4), fall through to the generic path.
@@ -1055,18 +1116,65 @@ static void nr_pdsch_symbol_processing(void *arg)
        anything to precode at all, never none. A PDU with no logical ports reaches none of
        the branches and precodes nothing, which is what it did before this dispatch existed. */
     DevAssert(precoder_paths == (num_log_ports > 0 ? 1 : 0));
-    stop_meas(&rdata->dlsch_precoding_stats);
+    stop_single_meas(&rdata->dlsch_precoding_stats);
   }
   // Task running in // completed
   completed_task_ans(rdata->ans);
+}
+
+/* Minimum chunk size in symbols, so small allocations stay serial. Above it, the
+   number of chunks follows the pool width. */
+#define NR_PDSCH_MOD_MIN_CHUNK_SYMS 2048
+
+static inline uint32_t nr_gcd_u32(uint32_t a, uint32_t b)
+{
+  while (b) { uint32_t t = a % b; a = b; b = t; }
+  return a;
+}
+
+/* Parallel scramble + modulate + layer-map over a chunk of the codeword.
+ * The three stages have no cross-element dependency, so chunks are independent.
+ * Chunk boundaries are granule-aligned (see do_one_dlsch()); only the last chunk may be
+ * short, and its rounded-up word count is covered by the slack on scrambled_output. */
+typedef struct {
+  const uint32_t *in;      // encoder output
+  const uint32_t *seq;     // gold sequence, from the caller's gold_cache()
+  uint32_t *scrambled;     // shared buffer, this chunk writes [word_off, word_off+n_words)
+  c16_t *tx_base;          // &tx_layers[0][0]
+  int layerSz;
+  uint32_t word_off, n_words, bit_len, sym_off, n_syms;
+  uint16_t Qm;
+  uint8_t n_layers;
+  task_ans_t *ans;
+} pdschModChunk_t;
+
+static void nr_pdsch_scramble_modulate_chunk(void *arg)
+{
+  pdschModChunk_t *d = (pdschModChunk_t *)arg;
+
+  uint32_t *out = d->scrambled + d->word_off;
+  const uint32_t *in = d->in + d->word_off;
+  const uint32_t *seq = d->seq + d->word_off;
+  for (uint32_t i = 0; i < d->n_words; i++)
+    out[i] = in[i] ^ seq[i];
+
+  // tl[l][k] is tx_layers[l][sym_off / n_layers + k]
+  c16_t (*tl)[d->layerSz] = (c16_t (*)[d->layerSz])(d->tx_base + d->sym_off / d->n_layers);
+  // required by the aligned SIMD stores in layer mapping
+  DevAssert(((uintptr_t)tl & 63) == 0);
+  // selects the right strategy for the layer count, so every rank can be chunked
+  const bool ok = nr_modulation_layer_mapping(out, d->bit_len, d->Qm, d->n_layers, d->layerSz, tl);
+  DevAssert(ok);
+
+  completed_task_ans(d->ans);
 }
 
 static int do_one_dlsch(unsigned char *input_ptr, PHY_VARS_gNB *gNB, NR_gNB_DLSCH_t *dlsch, int frame, int slot)
 {
   NR_DL_FRAME_PARMS *frame_parms = &gNB->frame_parms;
 
-  time_stats_t *dlsch_scrambling_stats = &gNB->dlsch_scrambling_stats;
   time_stats_t *dlsch_modulation_stats = &gNB->dlsch_modulation_stats;
+  time_stats_t *dlsch_layer_clear_stats = &gNB->dlsch_layer_clear_stats;
   freq_alloc_bitmap_t *freq_alloc = &dlsch->freq_alloc;
   const nfapi_nr_dl_tti_pdsch_pdu_rel15_t *rel15 = &dlsch->pdsch_pdu->pdsch_pdu_rel15;
   const int layerSz = frame_parms->N_RB_DL * frame_parms->symbols_per_slot * NR_NB_SC_PER_RB;
@@ -1112,7 +1220,14 @@ static int do_one_dlsch(unsigned char *input_ptr, PHY_VARS_gNB *gNB, NR_gNB_DLSC
 
   int layerSz2 = (layerSz + 63) & ~63;
   c16_t tx_layers[rel15->nrOfLayers][layerSz2] __attribute__((aligned(64)));
-  memset(tx_layers, 0, sizeof(tx_layers));
+  /* Clear only the tail of each layer: the layer mapping writes [0, layer_used) of every
+     layer, which is all the symbol tasks read. */
+  const uint32_t layer_used = (encoded_length / Qm) / rel15->nrOfLayers;
+  START_MEAS_FULL_SLOT(dlsch_layer_clear_stats, slot_type, NR_DOWNLINK_SLOT);
+  if (layer_used < (uint32_t)layerSz2)
+    for (int l = 0; l < rel15->nrOfLayers; l++)
+      memset(&tx_layers[l][layer_used], 0, ((uint32_t)layerSz2 - layer_used) * sizeof(c16_t));
+  STOP_MEAS_FULL_SLOT(dlsch_layer_clear_stats, slot_type, NR_DOWNLINK_SLOT);
 
   /* A single codeword. TS 38.211 only uses a second one above 4 layers, this PHY is capped
      at NR_MAX_NB_LAYERS == 4, and the scheduler sets NrOfCodewords = 1 unconditionally --
@@ -1122,17 +1237,76 @@ static int do_one_dlsch(unsigned char *input_ptr, PHY_VARS_gNB *gNB, NR_gNB_DLSC
               rel15->NrOfCodewords,
               NR_MAX_NB_LAYERS);
 
-  START_MEAS_FULL_SLOT(dlsch_scrambling_stats, slot_type, NR_DOWNLINK_SLOT);
   uint32_t scrambled_output[(encoded_length >> 5) + 4]; // modulator access by 4 bytes in some cases
-  memset(scrambled_output, 0, sizeof(scrambled_output));
-  nr_pdsch_codeword_scrambling(input_ptr, encoded_length, 0 /* q: the only codeword */,
-                               rel15->dataScramblingId, rel15->rnti, scrambled_output);
-  STOP_MEAS_FULL_SLOT(dlsch_scrambling_stats, slot_type, NR_DOWNLINK_SLOT);
+  const uint32_t roundedSz = (encoded_length + 31) / 32;
+
+  /* Split scramble+modulate+layer-map over the pool when the allocation is large enough.
+     A chunk boundary must be:
+       - 32-bit aligned (the scrambler XORs whole words);
+       - a whole number of per-layer symbols (unit = Qm * n_layers bits), so each chunk
+         writes a contiguous, disjoint slice of every layer;
+       - 64-byte aligned within a layer, for the aligned SIMD stores in layer mapping:
+         a multiple of 16 * unit gives a per-layer offset that is a multiple of 16 c16_t.
+     lcm(32, 16 * unit) satisfies all three. */
+  uint32_t nb_chunks = 1;
+  const uint32_t unit = (uint32_t)Qm * rel15->nrOfLayers;
+  const uint32_t align_unit = 16u * unit; // 16 c16_t = 64 B per layer
+  const uint32_t granule_bits = (32u / nr_gcd_u32(32u, align_unit)) * align_unit;
+  const uint32_t granules_total = (encoded_length + granule_bits - 1) / granule_bits;
+  if (gNB->num_pdsch_symbols_per_thread > 0) {
+    /* one chunk per worker plus one for the caller, which runs the last inline */
+    const uint32_t by_pool = (uint32_t)gNB->threadPool.len_thr + 1;
+    const uint32_t by_size = (encoded_length / Qm) / NR_PDSCH_MOD_MIN_CHUNK_SYMS;
+    nb_chunks = by_pool < by_size ? by_pool : by_size;
+    if (nb_chunks > granules_total)
+      nb_chunks = granules_total;
+    if (nb_chunks < 1)
+      nb_chunks = 1;
+  }
 
   START_MEAS_FULL_SLOT(dlsch_modulation_stats, slot_type, NR_DOWNLINK_SLOT);
-  const bool mapped_ok =
-      nr_modulation_layer_mapping(scrambled_output, encoded_length, Qm, rel15->nrOfLayers, layerSz2, tx_layers);
-  AssertFatal(mapped_ok, "Unsupported modulation/layer mapping for Qm %d, %d layers\n", Qm, rel15->nrOfLayers);
+  if (nb_chunks > 1) {
+    /* only the trailing slack the modulator may over-read: the chunks tile [0, roundedSz) */
+    memset(scrambled_output + roundedSz, 0, (sizeof(scrambled_output) / 4 - roundedSz) * 4);
+    // gold_cache() is thread-local: fetch the sequence once here and share it
+    const uint32_t *seq = gold_cache((rel15->rnti << 15) + (0 << 14) + rel15->dataScramblingId, roundedSz);
+    pdschModChunk_t cd[nb_chunks];
+    task_ans_t mans;
+    init_task_ans(&mans, nb_chunks);
+    for (uint32_t c = 0; c < nb_chunks; c++) {
+      const uint32_t b0 = ((granules_total * c) / nb_chunks) * granule_bits;
+      uint32_t b1 = ((granules_total * (c + 1)) / nb_chunks) * granule_bits;
+      if (b1 > encoded_length || c == nb_chunks - 1)
+        b1 = encoded_length;
+      cd[c] = (pdschModChunk_t){.in = (const uint32_t *)input_ptr,
+                                .seq = seq,
+                                .scrambled = scrambled_output,
+                                .tx_base = &tx_layers[0][0],
+                                .layerSz = layerSz2,
+                                .word_off = b0 / 32,
+                                .n_words = ((b1 + 31) / 32) - (b0 / 32),
+                                .bit_len = b1 - b0,
+                                .sym_off = b0 / Qm,
+                                .n_syms = (b1 - b0) / Qm,
+                                .Qm = Qm,
+                                .n_layers = rel15->nrOfLayers,
+                                .ans = &mans};
+      if (c < nb_chunks - 1) {
+        task_t t = {.func = &nr_pdsch_scramble_modulate_chunk, .args = &cd[c]};
+        pushTpool(&gNB->threadPool, t);
+      } else {
+        nr_pdsch_scramble_modulate_chunk(&cd[c]); // last one inline, like the symbol tasks
+      }
+    }
+    join_task_ans(&mans);
+  } else {
+    memset(scrambled_output, 0, sizeof(scrambled_output));
+    nr_pdsch_codeword_scrambling(input_ptr, encoded_length, 0 /* q: the only codeword */,
+                                 rel15->dataScramblingId, rel15->rnti, scrambled_output);
+    const bool mapped_ok =
+        nr_modulation_layer_mapping(scrambled_output, encoded_length, Qm, rel15->nrOfLayers, layerSz2, tx_layers);
+    AssertFatal(mapped_ok, "Unsupported modulation/layer mapping for Qm %d, %d layers\n", Qm, rel15->nrOfLayers);
+  }
   STOP_MEAS_FULL_SLOT(dlsch_modulation_stats, slot_type, NR_DOWNLINK_SLOT);
 
   /// Layer Precoding and Antenna port mapping
@@ -1147,20 +1321,28 @@ static int do_one_dlsch(unsigned char *input_ptr, PHY_VARS_gNB *gNB, NR_gNB_DLSC
   const uint16_t symb_bitmap = SL_to_bitmap(rel15->StartSymbolIndex, rel15->NrOfSymbols);
   uint16_t ant_to_map[frame_parms->nb_antennas_tx];
   const uint16_t num_log_ports = rel15->param_v4.numberCodewords ? rel15->param_v4.spatialStreamsCw[0].numSpatialStreamIndices : 0;
-  for (int ant = 0; ant < num_log_ports; ant++) {
+  // beamformed with the digital beam table, the PDSCH reaches every baseband port and leaves no beam ID
+  const bool dbt = nr_dbt_pdu(&gNB->common_vars, pb);
+  for (int ant = 0; ant < num_log_ports && !dbt; ant++) {
     const uint16_t beam_id = pb->prgs_list[0].dig_bf_interface_list[ant].beam_idx;
     ant_to_map[ant] = get_first_ant_idx(gNB->enable_analog_das,
                                                   frame_parms->nb_antennas_tx / gNB->common_vars.num_beams_period,
                                                   beam_id,
                                                   rel15->param_v4.spatialStreamsCw[0].spatialStreamIndices[ant]);
-    beam_index_allocation(beam_id,
-                          ant_to_map[ant],
-                          1,
-                          frame_parms->symbols_per_slot,
-                          slot,
-                          symb_bitmap,
-                          frame_parms->nb_antennas_tx,
-                          gNB->common_vars.beam_id);
+    AssertFatal(ant_to_map[ant] < gNB->common_vars.num_tx_bb,
+                "PDSCH on port %d of %d\n",
+                ant_to_map[ant],
+                gNB->common_vars.num_tx_bb);
+    if (ant < pb->dig_bf_interfaces)
+      beam_index_allocation(beam_id,
+                            ant_to_map[ant],
+                            1,
+                            frame_parms->symbols_per_slot,
+                            slot,
+                            symb_bitmap,
+                            gNB->common_vars.num_tx_bb,
+                            gNB->common_vars.num_beams_period,
+                            gNB->common_vars.beam_id);
   }
 
   // spawn symbol threads
@@ -1202,6 +1384,7 @@ static int do_one_dlsch(unsigned char *input_ptr, PHY_VARS_gNB *gNB, NR_gNB_DLSC
     rdata->n_ptrs = n_ptrs;
     rdata->ant_to_map = ant_to_map;
     for (int s = l_symbol; s < l_symbol + rdata->numSymbols; s++) {
+      rdata->csi_res_bitmap[s] = dlsch->csi_res_bitmap[s];
       rdata->re_beginning_of_symbol[s] = re_beginning_of_symbol;
       re_beginning_of_symbol += freq_alloc->num_rbs * NR_NB_SC_PER_RB;
       if (n_ptrs > 0 && IS_BIT_SET(dlPtrsSymPos, s)) {
@@ -1209,9 +1392,10 @@ static int do_one_dlsch(unsigned char *input_ptr, PHY_VARS_gNB *gNB, NR_gNB_DLSC
       } else if (rel15->dlDmrsSymbPos & (1 << s)) {
         re_beginning_of_symbol -= n_dmrs;
       }
+      re_beginning_of_symbol -= dlsch->csi_re_count[s];
     }
-    reset_meas(&rdata->dlsch_resource_mapping_stats);
-    reset_meas(&rdata->dlsch_precoding_stats);
+    reset_single_meas(&rdata->dlsch_resource_mapping_stats);
+    reset_single_meas(&rdata->dlsch_precoding_stats);
     for (int l = 0; l < rel15->nrOfLayers; l++)
       rdata->tx_layers[l] = tx_layers[l];
     if (l_symbol < rel15->StartSymbolIndex + rel15->NrOfSymbols - num_pdsch_symbols_per_task) {
@@ -1223,8 +1407,8 @@ static int do_one_dlsch(unsigned char *input_ptr, PHY_VARS_gNB *gNB, NR_gNB_DLSC
   }
   join_task_ans(&ans);
   for (int i = 0; i < nb_tasks; i++) {
-    merge_meas(&gNB->dlsch_resource_mapping_stats, &arr[i].dlsch_resource_mapping_stats);
-    merge_meas(&gNB->dlsch_precoding_stats, &arr[i].dlsch_precoding_stats);
+    MERGE_SINGLE_MEAS_FULL_SLOT(&gNB->dlsch_resource_mapping_stats, &arr[i].dlsch_resource_mapping_stats, slot_type, NR_DOWNLINK_SLOT);
+    MERGE_SINGLE_MEAS_FULL_SLOT(&gNB->dlsch_precoding_stats, &arr[i].dlsch_precoding_stats, slot_type, NR_DOWNLINK_SLOT);
   }
   STOP_MEAS_FULL_SLOT(&gNB->dlsch_pdsch_generation_stats, slot_type, NR_DOWNLINK_SLOT);
   /* output and its parts for each dlsch should be aligned on 64 bytes (or 8 * 64 bits)
@@ -1232,6 +1416,58 @@ static int do_one_dlsch(unsigned char *input_ptr, PHY_VARS_gNB *gNB, NR_gNB_DLSC
    */
   uint32_t size_output_tb = freq_alloc->num_rbs * frame_parms->symbols_per_slot * NR_NB_SC_PER_RB * Qm * rel15->nrOfLayers;
   return ((size_output_tb + 511) >> 9) << 6;
+}
+
+static void determine_unav_resources(const nfapi_nr_dl_tti_pdsch_pdu_rel15_t *rel15, NR_gNB_DLSCH_t *dlsch)
+{
+  /* PTRS */
+  uint16_t ptrsSymPos = 0;
+  int n_ptrs = 0;
+  uint32_t ptrsSymbPerSlot = 0;
+  if (rel15->pduBitmap & 0x1) {
+    ptrsSymPos = get_ptrs_symb_idx(rel15->NrOfSymbols, rel15->StartSymbolIndex, 1 << rel15->PTRSTimeDensity, rel15->dlDmrsSymbPos);
+    n_ptrs = (dlsch->freq_alloc.num_rbs + rel15->PTRSFreqDensity - 1) / rel15->PTRSFreqDensity;
+    ptrsSymbPerSlot = get_ptrs_symbols_in_slot(ptrsSymPos, rel15->StartSymbolIndex, rel15->NrOfSymbols);
+  }
+  dlsch->unav_res = ptrsSymbPerSlot * n_ptrs;
+
+  /* CSI-RS */
+  for (int s = rel15->StartSymbolIndex; s < rel15->StartSymbolIndex + rel15->NrOfSymbols; s++) {
+    dlsch->csi_res_bitmap[s] = 0;
+    dlsch->csi_re_count[s] = 0;
+  }
+  int num_csi = rel15->maintenance_parms_v3.numCSIRSForRM;
+  if (num_csi == 0)
+    return;
+
+  int num_even_rb = 0;
+  int num_words = (dlsch->freq_alloc.last_rb / 32) + 1;
+  for (int i = dlsch->freq_alloc.first_rb / 32; i < num_words; i++) {
+    uint32_t w = dlsch->freq_alloc.bitmap[i];
+    uint32_t even_mask = (i % 2 == 0) ? 0x55555555 : 0xAAAAAAAA;
+    num_even_rb += __builtin_popcount(w & even_mask);
+  }
+  int num_odd_rb = dlsch->freq_alloc.num_rbs - num_even_rb;
+
+  for (int s = rel15->StartSymbolIndex; s < rel15->StartSymbolIndex + rel15->NrOfSymbols; s++) {
+    for (int i = 0; i < num_csi; i++) {
+      nfapi_nr_dl_tti_csi_rs_pdu_rel15_t *csi = &dlsch->csi_rm[i];
+      dlsch->csi_res_bitmap[s] |= build_csi_overlap_bitmap(csi->row,
+                                                           csi->symb_l0,
+                                                           csi->symb_l1,
+                                                           csi->freq_density,
+                                                           csi->freq_domain,
+                                                           s);
+    }
+    if (dlsch->csi_res_bitmap[s] != 0) {
+      AssertFatal(!(rel15->dlDmrsSymbPos & (1 << s)), "CSI-RS for rate matching in PDSCH DMRS symbol %d not supported\n", s);
+      AssertFatal(!(ptrsSymPos & (1 << s)), "CSI-RS for rate matching in PDSCH PTRS symbol %d not supported\n", s);
+      int even_count = __builtin_popcount(dlsch->csi_res_bitmap[s] & 0xfff);
+      int odd_count = __builtin_popcount((dlsch->csi_res_bitmap[s] >> 16) & 0xfff);
+      dlsch->csi_re_count[s] = num_even_rb * even_count + num_odd_rb * odd_count;
+      dlsch->unav_res += dlsch->csi_re_count[s];
+    }
+  }
 }
 
 void nr_generate_pdsch(PHY_VARS_gNB *gNB, int n_dlsch, NR_gNB_DLSCH_t *dlsch_array, int frame, int slot)
@@ -1258,26 +1494,13 @@ void nr_generate_pdsch(PHY_VARS_gNB *gNB, int n_dlsch, NR_gNB_DLSCH_t *dlsch_arr
           dlsch->freq_alloc.last_rb,
           dlsch->freq_alloc.num_rbs);
 
-    const int Qm = rel15->qamModOrder[0];
-
-    /* PTRS */
-    uint16_t dlPtrsSymPos = 0;
-    int n_ptrs = 0;
-    uint32_t ptrsSymbPerSlot = 0;
-    if (rel15->pduBitmap & 0x1) {
-      dlPtrsSymPos =
-          get_ptrs_symb_idx(rel15->NrOfSymbols, rel15->StartSymbolIndex, 1 << rel15->PTRSTimeDensity, rel15->dlDmrsSymbPos);
-      n_ptrs = (dlsch->freq_alloc.num_rbs + rel15->PTRSFreqDensity - 1) / rel15->PTRSFreqDensity;
-      ptrsSymbPerSlot = get_ptrs_symbols_in_slot(dlPtrsSymPos, rel15->StartSymbolIndex, rel15->NrOfSymbols);
-    }
-    dlsch->unav_res = ptrsSymbPerSlot * n_ptrs;
-
-    /// CRC, coding, interleaving and rate matching
+    determine_unav_resources(rel15, dlsch);
     AssertFatal(dlsch->pdu != NULL, "%4d.%2d no PDU for PDSCH generation\n", frame, slot);
 
     /* output and its parts for each dlsch should be aligned on 64 bytes (or 8 * 64 bits)
      * => size_output is a sum of parts sizes rounded up to a multiple of 8 * 64
      */
+    const int Qm = rel15->qamModOrder[0];
     size_t size_output_tb = dlsch->freq_alloc.num_rbs * NR_SYMBOLS_PER_SLOT * NR_NB_SC_PER_RB * Qm * rel15->nrOfLayers;
     size_output += ceil_mod(size_output_tb, 8 * 64);
   }

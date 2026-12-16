@@ -108,17 +108,14 @@ void combine_ul_beam_fd(const c16_t *const fft_data[],
   }
   const int nb_ant = nb_rx < ORU_CODEBOOK_MAX_NB_TX ? nb_rx : ORU_CODEBOOK_MAX_NB_TX;
   for (int a = 0; a < nb_ant; a++) {
-    // Same per-bin saturating multiply-accumulate as the DL codebook path, with the conjugate
-    // (receive) weight: see the header for why UL uses w^H.
-    const c16_t w = cb->w[bidx][a][stream_id];
-    const c16_t w_rx = {.r = w.r, .i = w.i == INT16_MIN ? INT16_MAX : (int16_t)-w.i};
-    rotate_add_cpx_vector(&fft_data[a][k0], w_rx, &out[k0], nk, 15);
+    // Same per-bin saturating multiply-accumulate as the DL codebook path, with the same weight:
+    // see the header for why UL uses w, not conj(w).
+    rotate_add_cpx_vector(&fft_data[a][k0], cb->w[bidx][a][stream_id], &out[k0], nk, 15);
   }
 }
 
 void combine_ul_beam_prbs(const c16_t *const fft_data[],
                           int nb_rx,
-                          int fft_size,
                           int nbins,
                           int start_prb,
                           int num_prb,
@@ -127,17 +124,8 @@ void combine_ul_beam_prbs(const c16_t *const fft_data[],
                           int stream_id,
                           c16_t *out)
 {
-  const int half = nbins / 2;
-  int c0 = start_prb * NR_NB_SC_PER_RB;
-  int c1 = c0 + num_prb * NR_NB_SC_PER_RB;
-  c0 = c0 < nbins ? c0 : nbins;
-  c1 = c1 < nbins ? c1 : nbins;
-  if (c0 < half) { // negative-frequency half: the tail of the FFT window
-    const int end = c1 < half ? c1 : half;
-    combine_ul_beam_fd(fft_data, nb_rx, fft_size - half + c0, end - c0, cb, beam_id, stream_id, out);
-  }
-  if (c1 > half) { // DC and positive-frequency half: the head of the FFT window
-    const int lo = c0 > half ? c0 : half;
-    combine_ul_beam_fd(fft_data, nb_rx, lo - half, c1 - lo, cb, beam_id, stream_id, out);
-  }
+  const int c0 = min(start_prb * NR_NB_SC_PER_RB, nbins);
+  const int c1 = min((start_prb + num_prb) * NR_NB_SC_PER_RB, nbins);
+  if (c1 > c0)
+    combine_ul_beam_fd(fft_data, nb_rx, c0, c1 - c0, cb, beam_id, stream_id, out);
 }

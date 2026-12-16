@@ -9,6 +9,8 @@
 #include "openair2/F1AP/f1ap_ids.h"
 #include "openair2/F1AP/f1ap_common.h"
 #include "openair2/LAYER2/nr_rlc/nr_rlc_oai_api.h"
+#include "openair2/NRUP/nr_up_du.h"
+#include "openair2/NRUP/nr_up.h"
 #include "F1AP_CauseRadioNetwork.h"
 #include "NR_HandoverPreparationInformation.h"
 #include "NR_CG-ConfigInfo.h"
@@ -41,26 +43,18 @@ static instance_t get_f1_gtp_instance(void)
   return inst->gtpInst;
 }
 
-bool DURecvCb(protocol_ctxt_t *ctxt_pP,
-              const srb_flag_t srb_flagP,
-              const rb_id_t rb_idP,
-              const mui_t muiP,
-              const confirm_t confirmP,
-              const sdu_size_t sdu_buffer_sizeP,
-              unsigned char *const sdu_buffer_pP,
-              const pdcp_transmission_mode_t modeP,
-              const uint32_t *sourceL2Id,
-              const uint32_t *destinationL2Id)
+/** @brief Delete one F1-U tunnel and drop matching DDS entry */
+static void nr_mac_du_delete_f1u_tunnel(instance_t f1inst, ue_id_t ue_id, rb_id_t rb_id)
 {
-  UNUSED(confirmP);
-  UNUSED(modeP);
-  UNUSED(sourceL2Id);
-  UNUSED(destinationL2Id);
-  // The buffer comes from the stack in gtp-u thread, we have a make a separate buffer to enqueue in a inter-thread message queue
-  uint8_t *sdu = malloc16(sdu_buffer_sizeP);
-  memcpy(sdu, sdu_buffer_pP, sdu_buffer_sizeP);
-  nr_rlc_data_req(ctxt_pP, srb_flagP, rb_idP, muiP, sdu_buffer_sizeP, sdu);
-  return true;
+  newGtpuDeleteOneTunnel(f1inst, ue_id, rb_id);
+  nr_up_release_drb(ue_id, rb_id);
+}
+
+/** @brief Delete all F1-U tunnels for a UE and drop DDS entries */
+static void nr_mac_du_delete_all_f1u_tunnels(instance_t f1inst, ue_id_t ue_id)
+{
+  newGtpuDeleteAllTunnels(f1inst, ue_id);
+  nr_up_release_ue(ue_id);
 }
 
 /** @brief Fill and send request to create GTP-U tunnel on F1 */
@@ -68,12 +62,15 @@ static f1ap_up_tnl_t f1_drb_gtpu_create(const gtpv1u_gnb_create_tunnel_req_t *re
 {
   f1ap_up_tnl_t out = {0};
 
+  nr_up_init_du(get_nr_up_if());
+  nr_up_add_ue(req->ue_id);
+
   LOG_I(GTPU, "Incoming DRB %d / PDU Session %d - UL TEID %d\n", req->incoming_rb_id, req->pdusession_id, req->outgoing_teid);
 
   instance_t f1inst = get_f1_gtp_instance();
   DevAssert(f1inst >= 0);
   gtpv1u_gnb_create_tunnel_resp_t resp = {0};
-  int ret = gtpv1u_create_ngu_tunnel(f1inst, req, &resp, DURecvCb, NULL, NULL);
+  int ret = gtpv1u_create_ngu_tunnel(f1inst, req, &resp, nr_up_f1u_dl_user_data_recv, NULL, NULL, NULL);
   AssertFatal(ret >= 0, "Unable to create GTP Tunnel for F1-U\n");
   AssertFatal(resp.gnb_addr.length == sizeof(in_addr_t),
               "GTP tunnel response address length %d does not match IPv4 size %zu\n",
@@ -81,6 +78,8 @@ static f1ap_up_tnl_t f1_drb_gtpu_create(const gtpv1u_gnb_create_tunnel_req_t *re
               sizeof(in_addr_t));
   memcpy(&out.tl_address, &resp.gnb_addr.buffer, resp.gnb_addr.length);
   out.teid = resp.gnb_NGu_teid;
+
+  nr_up_du_initial_ddds(req->ue_id, req->incoming_rb_id);
 
   return out;
 }
@@ -105,7 +104,7 @@ void du_clear_all_ue_states()
     // free all F1 contexts
     if (du_exists_f1_ue_data(rnti))
       du_remove_f1_ue_data(rnti);
-    newGtpuDeleteAllTunnels(f1inst, rnti);
+    nr_mac_du_delete_all_f1u_tunnels(f1inst, rnti);
     to_release[num_release++] = rnti;
   }
 
@@ -210,8 +209,10 @@ void f1_setup_response(const f1ap_setup_resp_t *resp)
 
 void f1_setup_failure(const f1ap_setup_failure_t *failure)
 {
-  UNUSED(failure);
-  LOG_E(MAC, "the CU reported F1AP Setup Failure, is there a configuration mismatch?\n");
+  LOG_E(MAC,
+        "the CU reported F1AP Setup Failure (cause %d/%ld), is there a configuration mismatch?\n",
+        failure->cause,
+        failure->cause_value);
   exit(1);
 }
 
@@ -391,7 +392,7 @@ static int handle_ue_context_drbs_release(NR_UE_info_t *UE,
       nr_mac_remove_lcid(&UE->UE_sched_ctrl, lcid);
       nr_rlc_release_entity(UE->rnti, lcid);
       if (f1inst >= 0) /* Delete F1 tunnel */
-        newGtpuDeleteOneTunnel(f1inst, UE->rnti, drb->id);
+        nr_mac_du_delete_f1u_tunnel(f1inst, UE->rnti, drb->id);
       asn_sequence_del(&cellGroupConfig->rlc_BearerToAddModList->list, idx, 1);
       long *plcid = malloc(sizeof(*plcid));
       AssertFatal(plcid, "out of memory\n");
@@ -572,7 +573,7 @@ static NR_UE_info_t *create_new_UE(gNB_MAC_INST *mac,
     AssertFatal(get_num_connected_ue(&mac->UE_info) == 0, "phytest: UE already present\n");
     rnti = 0x1234;
   } else {
-    bool found = nr_mac_get_new_rnti(&mac->UE_info, &rnti);
+    bool found = nr_mac_get_new_rnti(&mac->UE_info, cell->common_channels.ServingCellConfigCommon, &rnti);
     if (!found)
       return NULL;
   }
@@ -589,7 +590,7 @@ static NR_UE_info_t *create_new_UE(gNB_MAC_INST *mac,
   int ssb_index = get_ssbidx_from_beam(cell, UE->UE_beam_index);
   if (is_SA) {
     cellGroupConfig = get_initial_cellGroupConfig(UE->uid, UE->is_redcap, scc, cell, &mac->rlc_config, ssb_index);
-    cellGroupConfig->spCellConfig->reconfigurationWithSync = get_reconfiguration_with_sync(UE->rnti, UE->uid, scc, mac->frame);
+    cellGroupConfig->spCellConfig->reconfigurationWithSync = get_reconfiguration_with_sync(UE->rnti, UE->uid, cell, mac->frame);
     if (source_dedicated)
       release_stale_ho_source_bwps(cellGroupConfig->spCellConfig->spCellConfigDedicated, source_dedicated);
     UE->local_bwp_id = cell->radio_config.first_active_bwp;
@@ -598,7 +599,7 @@ static NR_UE_info_t *create_new_UE(gNB_MAC_INST *mac,
     NR_FrequencyInfoDL_t *frequencyInfoDL = scc->downlinkConfigCommon->frequencyInfoDL;
     UE->uecap_fs_ids = feature_set_ids_handler(cap, frequencyInfoDL, EN_DC);
     cellGroupConfig = get_default_secondaryCellGroup(scc, cap, &UE->uecap_fs_ids, 1, 1, &cell->radio_config, cell, UE->uid, ssb_index);
-    cellGroupConfig->spCellConfig->reconfigurationWithSync = get_reconfiguration_with_sync(UE->rnti, UE->uid, scc, mac->frame);
+    cellGroupConfig->spCellConfig->reconfigurationWithSync = get_reconfiguration_with_sync(UE->rnti, UE->uid, cell, mac->frame);
     // TODO: in NSA we assign capabilities here, otherwise outside => not logic
     UE->capability = cap;
     UE->local_bwp_id = 1; // get_default_secondaryCellGroup sets 1st active BWP as 1
@@ -824,13 +825,24 @@ void ue_context_setup_request(const f1ap_ue_context_setup_req_t *req)
   resp.du_to_cu_rrc_info.cell_group_config = encode_cellgroup_config(new_CellGroup);
 
   ASN_STRUCT_FREE(asn_DEF_NR_CellGroupConfig, UE->reconfigCellGroup);
-  UE->reconfigCellGroup = new_CellGroup;
+  if (ue_id_provided) {
+    // enqueue cellGroupConfig for application on ack
+    UE->reconfigCellGroup = new_CellGroup;
+  } else {
+    // HO, NSA, phy-test, do-ra: the UE will come with the cellGroupConfig
+    // applied, apply now new_CellGroup was cloned from UE->CellGroup, replace
+    // the latter with the former
+    ASN_STRUCT_FREE(asn_DEF_NR_CellGroupConfig, UE->CellGroup);
+    UE->CellGroup = new_CellGroup;
+    UE->reconfigCellGroup = NULL;
+  }
+
   int ss_type = cg_configinfo ? NR_SearchSpace__searchSpaceType_PR_ue_Specific: NR_SearchSpace__searchSpaceType_PR_common;
   configure_UE_BWP(cell, scc, UE, false, ss_type, -1, -1);
 
   if (mtc) {
     /* creates a suitable measGap config to be used in the gNB */
-    UE->measgap_config = create_measgap_config(mtc, UE->current_DL_BWP.scs, cell->radio_config.minRXTXTIME);
+    UE->measgap_config = create_measgap_config(mtc, UE->current_DL_BWP.scs, cell->radio_config.min_k1);
     /* encodes the measGapConfig created, if useful (or not!) */
     byte_array_t *mgc = calloc_or_fail(1, sizeof(*mgc));
     mgc->buf = calloc_or_fail(1, 1024);
@@ -987,7 +999,7 @@ void ue_context_modification_request(const f1ap_ue_context_mod_req_t *req)
 
     /* Encode CellGroupConfig for transparent forwarding in the DU to CU trasnfer IE
      * CU will forward these encoded bytes directly to UE without decode/re-encode cycles */
-    resp.du_to_cu_rrc_info = calloc_or_fail(1, sizeof(du_to_cu_rrc_information_t));
+    resp.du_to_cu_rrc_info = calloc_or_fail(1, sizeof(*resp.du_to_cu_rrc_info));
     resp.du_to_cu_rrc_info->cell_group_config = encode_cellgroup_config(new_CellGroup);
 
     // Replace reconfigCellGroup with new_CellGroup (now contains complete config with spCellConfig restored)
@@ -1053,9 +1065,9 @@ void ue_context_modification_confirm(const f1ap_ue_context_modif_confirm_t *conf
   UE->cm_info.trigger_info = NO_TRIGGER;
   NR_SCHED_UNLOCK(&mac->sched_lock);
 
-  if (confirm->rrc_container_length > 0) {
+  if (confirm->rrc_container && confirm->rrc_container->len > 0) {
     logical_chan_id_t id = 1;
-    nr_rlc_srb_recv_sdu(confirm->gNB_DU_ue_id, id, confirm->rrc_container, confirm->rrc_container_length);
+    nr_rlc_srb_recv_sdu(confirm->gNB_DU_ue_id, id, confirm->rrc_container->buf, confirm->rrc_container->len);
   }
 }
 
@@ -1115,15 +1127,15 @@ void ue_context_release_command(const f1ap_ue_context_rel_cmd_t *cmd)
 
   instance_t f1inst = get_f1_gtp_instance();
   if (f1inst >= 0)
-    newGtpuDeleteAllTunnels(f1inst, cmd->gNB_DU_ue_id);
+    nr_mac_du_delete_all_f1u_tunnels(f1inst, cmd->gNB_DU_ue_id);
 
-  if (UE->UE_sched_ctrl.ul_failure || !cmd->rrc_container) {
+  if (UE->UE_sched_ctrl.link_failure || !cmd->rrc_container) {
     /* The UE is already not connected anymore or we have nothing to forward*/
     nr_mac_release_ue(mac, cmd->gNB_DU_ue_id);
     nr_mac_trigger_release_complete(mac, cmd->gNB_DU_ue_id);
   } else if (cmd->rrc_container && cmd->srb_id){
     /* UE is in sync: forward release message and mark to be deleted
-     * after UL failure */
+     * after link failure */
     byte_array_t *rrc_cont = cmd->rrc_container;
     nr_rlc_srb_recv_sdu(cmd->gNB_DU_ue_id, *cmd->srb_id, rrc_cont->buf, rrc_cont->len);
     nr_mac_trigger_release_timer(&UE->UE_sched_ctrl, UE->current_UL_BWP.scs);
@@ -1184,8 +1196,10 @@ static void process_reestablishment(gNB_MAC_INST *mac, uint32_t new_dl_rrc_id, u
   nr_rlc_remove_ue(new_dl_rrc_id);
   nr_rlc_update_id(old_dl_rrc_id, new_dl_rrc_id);
   instance_t f1inst = get_f1_gtp_instance();
-  if (f1inst >= 0) // we actually use F1-U
+  if (f1inst >= 0) { // we actually use F1-U
     gtpv1u_update_ue_id(f1inst, old_dl_rrc_id, new_dl_rrc_id);
+    nr_up_update_ue_id(old_dl_rrc_id, new_dl_rrc_id);
+  }
 
   /* Per TS 38.331 5.3.7.2: the UE releases the spCellConfig, so we drop it
    * from the current configuration. It will be reapplied when the
@@ -1305,6 +1319,31 @@ void trp_information_request(const f1ap_trp_information_req_t *req)
     mac->mac_rrc.trp_information_failure(&fail);
     return;
   }
+
+  const f1ap_trp_information_type_list_t *types = &req->trp_information_type_list;
+  for (int i = 0; i < types->trp_information_type_list_length; i++) {
+    bool unsupported = false;
+    switch (types->trp_information_type_item[i]) {
+      case F1AP_TRP_INFORMATION_TYPE_ITEM_PRS_CONFIG:
+        unsupported = (mac->prs_config == NULL);
+        break;
+      case F1AP_TRP_INFORMATION_TYPE_ITEM_SSB_CONFIG:
+      case F1AP_TRP_INFORMATION_TYPE_ITEM_SFN_INIT_TIME:
+      case F1AP_TRP_INFORMATION_TYPE_ITEM_SPATIAL_DIRECTION_INFO:
+        unsupported = true;
+        break;
+      default:
+        break;
+    }
+    if (unsupported) {
+      LOG_E(NR_MAC, "TRP Information Request: requested information type %d not available\n", types->trp_information_type_item[i]);
+      f1ap_trp_information_failure_t fail = {.transaction_id = req->transaction_id};
+      fail.cause = F1AP_CAUSE_RADIO_NETWORK;
+      mac->mac_rrc.trp_information_failure(&fail);
+      return;
+    }
+  }
+
   uint8_t NumTRPs = positioning_config->num_trp;
   f1ap_trp_information_resp_t resp = {0};
 
@@ -1319,7 +1358,9 @@ void trp_information_request(const f1ap_trp_information_req_t *req)
     for (int i = 0; i < trp_list_length; i++) {
       for (int j = 0; j < NumTRPs; j++) {
         if (positioning_config->trps[j].id == req->trp_list.trp_list_item[i].trp_id) {
-          resp.trp_information_list.trp_information_item[trp_resp_len].trp_id = req->trp_list.trp_list_item[i].trp_id;
+          f1ap_trp_information_t *trp_info_item = &resp.trp_information_list.trp_information_item[trp_resp_len];
+          trp_info_item->trp_id = positioning_config->trps[j].id;
+          create_trp_info_item(req, trp_info_item, positioning_config, j);
           trp_resp_len++;
         }
       }

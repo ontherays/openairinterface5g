@@ -15,8 +15,8 @@
 #include "PHY/NR_REFSIG/dmrs_nr.h"
 #include "PHY/NR_REFSIG/ptrs_nr.h"
 #include "PHY/NR_TRANSPORT/nr_transport_proto.h"
-#include "PHY/NR_UE_ESTIMATION/filt16a_32.h"
-#include "PHY/NR_TRANSPORT/nr_sch_dmrs.h"
+#include "PHY/nr_phy_common/inc/filt16a_32.h"
+#include "PHY/nr_phy_common/inc/nr_sch_dmrs.h"
 #include "PHY/NR_REFSIG/ul_ref_seq_nr.h"
 #include "executables/softmodem-common.h"
 #include "nr_phy_common.h"
@@ -54,28 +54,6 @@ typedef struct puschAntennaProc_s {
   c16_t *pusch_ch_est_dmrs_pos_slot_mem;
   int dmrs_symbol_start_idx;
 } puschAntennaProc_t;
-
-__attribute__((always_inline)) inline c16_t c32x16cumulVectVectWithSteps(c16_t *in1,
-                                                                         int *offset1,
-                                                                         const int step1,
-                                                                         c16_t *in2,
-                                                                         int *offset2,
-                                                                         const int step2,
-                                                                         const int modulo2,
-                                                                         const int N)
-{
-  int localOffset1 = *offset1;
-  int localOffset2 = *offset2;
-  c32_t cumul = {0};
-  for (int i = 0; i < N; i++) {
-    cumul = c32x16maddShift(in1[localOffset1], in2[localOffset2], cumul, 15);
-    localOffset1 += step1;
-    localOffset2 = (localOffset2 + step2) % modulo2;
-  }
-  *offset1 = localOffset1;
-  *offset2 = localOffset2;
-  return c16x32div(cumul, N);
-}
 
 static void nr_pusch_antenna_processing(void *arg)
 {
@@ -600,13 +578,9 @@ int nr_pusch_channel_estimation(PHY_VARS_gNB *gNB,
     rdata->ans = &ans;
     rdata->pusch_ch_est_dmrs_pos_slot_mem = pusch_ch_est_dmrs_pos_slot_mem;
     rdata->dmrs_symbol_start_idx = dmrs_symbol_start_idx;
-    // Call the nr_pusch_antenna_processing function
-    if (job_id == num_jobs - 1) {
-      // Run the last job inline
-      nr_pusch_antenna_processing(rdata);
-    } else {
-      pushTpool(&gNB->threadPool, task);
-    }
+    // Call the nr_pusch_antenna_processing function. The last job runs on this thread,
+    // which would otherwise just block in join_task_ans() below.
+    pushTpool_batch(&gNB->threadPool, task, job_id == num_jobs - 1);
   } // Antenna Loop
 
   join_task_ans(&ans);
@@ -1077,6 +1051,7 @@ int nr_srs_channel_interpolation(int p_index,
                                  c16_t srs_estimated_channel_time[NR_SRS_IDFT_OVERSAMP_FACTOR * ofdm_symbol_size],
                                  c16_t srs_estimated_channel_time_shifted[NR_SRS_IDFT_OVERSAMP_FACTOR * ofdm_symbol_size],
                                  uint32_t *signal_power,
+                                 int *idft_shift,
                                  c16_t delay_table[2 * MAX_DELAY_COMP + 1][NR_MAX_OFDM_SYMBOL_SIZE])
 {
 #ifdef SRS_DEBUG
@@ -1228,7 +1203,11 @@ int nr_srs_channel_interpolation(int p_index,
   memcpy(&chF_interpol[0], &srs_estimated_channel_freq_avg[ofdm_symbol_size_half], ofdm_symbol_size_half * sizeof(c16_t));
   memcpy(&chF_interpol[start_offset], &srs_estimated_channel_freq_avg[0], ofdm_symbol_size_half * sizeof(c16_t));
 
-  // Convert to time domain oversampled
+  // Convert to time domain oversampled; the input is prescaled so that the IDFT output fits int16
+  *idft_shift = nr_idft_prescale_shift(chF_interpol, ofdm_os_size);
+  if (*idft_shift)
+    for (int i = 0; i < ofdm_os_size; i++)
+      chF_interpol[i] = (c16_t){chF_interpol[i].r >> *idft_shift, chF_interpol[i].i >> *idft_shift};
   freq2time(ofdm_os_size, (int16_t *)chF_interpol, (int16_t *)srs_estimated_channel_time);
 
   // Do FFT shift

@@ -10,9 +10,11 @@
 #include "PHY/CODING/coding_extern.h"
 #include "PHY/CODING/nrLDPC_extern.h"
 #include "PHY/CODING/nrLDPC_coding/nrLDPC_coding_interface.h"
+#include "PHY/nr_phy_common/inc/nr_phy_common.h"
 #include "PHY/NR_UE_TRANSPORT/nr_transport_ue.h"
 #include "T_messages_creator.h"
 #include "executables/nr-uesoftmodem.h"
+#include "PHY/nr_phy_common/inc/nr_phy_common.h"
 
 int nr_ulsch_pre_encoding(NR_UL_UE_HARQ_t *harq_process,
                           uint32_t tb_size_bytes,
@@ -23,7 +25,11 @@ int nr_ulsch_pre_encoding(NR_UL_UE_HARQ_t *harq_process,
 
   ///////////////////////// a---->| add CRC |---->b /////////////////////////
 
-  const int max_payload_bytes = MAX_NUM_NR_ULSCH_SEGMENTS_PER_LAYER * nrOfLayers * 1056;
+  // payload_AB holds the TB and its CRC of at most 3 bytes
+  if (tb_size_bytes + 3 > harq_process->payload_AB_size) {
+    LOG_E(PHY, "TB of %u bytes is too big for the HARQ buffer of %d bytes\n", tb_size_bytes, harq_process->payload_AB_size);
+    return -1;
+  }
   int B;
   if (A > NR_MAX_PDSCH_TBS) {
     // Add 24-bit crc (polynomial A) to payload
@@ -32,14 +38,12 @@ int nr_ulsch_pre_encoding(NR_UL_UE_HARQ_t *harq_process,
     harq_process->payload_AB[1 + (A >> 3)] = ((uint8_t *)&crc)[1];
     harq_process->payload_AB[2 + (A >> 3)] = ((uint8_t *)&crc)[0];
     B = A + 24;
-    AssertFatal((A / 8) + 4 <= max_payload_bytes, "A %d is too big (A/8+4 = %d > %d)\n", A, (A / 8) + 4, max_payload_bytes);
   } else {
     // Add 16-bit crc (polynomial A) to payload
     const unsigned int crc = crc16(harq_process->payload_AB, A) >> 16;
     harq_process->payload_AB[A >> 3] = ((uint8_t *)&crc)[1];
     harq_process->payload_AB[1 + (A >> 3)] = ((uint8_t *)&crc)[0];
     B = A + 16;
-    AssertFatal((A / 8) + 3 <= max_payload_bytes, "A %d is too big (A/8+3 = %d > %d)\n", A, (A / 8) + 3, max_payload_bytes);
   }
 
   ///////////////////////// b---->| block segmentation |---->c /////////////////////////
@@ -54,7 +58,7 @@ int nr_ulsch_pre_encoding(NR_UL_UE_HARQ_t *harq_process,
                                      &harq_process->Z,
                                      &harq_process->F,
                                      harq_process->BG);
-  if (harq_process->C > MAX_NUM_NR_DLSCH_SEGMENTS_PER_LAYER * nrOfLayers) {
+  if (harq_process->C > MAX_NUM_NR_XLSCH_SEGMENTS_PER_LAYER * nrOfLayers) {
     LOG_E(PHY, "nr_segmentation.c: too many segments %d, B %d\n", harq_process->C, B);
     return (-1);
   }
@@ -115,7 +119,8 @@ int nr_ulsch_encoding(PHY_VARS_NR_UE *ue,
     TB_parameters->A = pusch_pdu->pusch_data.tb_size / 8;
     TB_parameters->segments = segments[pusch_id];
 
-    memset(harq_process->f, 0, 14 * nb_rb * 12 * 16);
+    int f_size = nr_max_coded_bits(nb_rb, NR_SYMBOLS_PER_SLOT, pusch_pdu->nrOfLayers) / 8 + 8;
+    memset(harq_process->f, 0, f_size);
     TB_parameters->output = harq_process->f;
 
     for (int r = 0; r < TB_parameters->C; r++) {
@@ -125,7 +130,7 @@ int nr_ulsch_encoding(PHY_VARS_NR_UE *ue,
          return -1;
       segment_parameters->c = harq_process->c[r];
       segment_parameters->E = E;
-      reset_meas(&segment_parameters->ts_ldpc_encode);
+      reset_single_meas(&segment_parameters->ts_ldpc_encode);
 
     } // TB_parameters->C
   } // pusch_id
@@ -137,7 +142,7 @@ int nr_ulsch_encoding(PHY_VARS_NR_UE *ue,
     nrLDPC_TB_encoding_parameters_t *TB_parameters = &TBs[pusch_id];
     for (int r = 0; r < TB_parameters->C; r++) {
       nrLDPC_segment_encoding_parameters_t *segment_parameters = &TB_parameters->segments[r];
-      merge_meas(&ue->phy_cpu_stats.cpu_time_stats[ULSCH_LDPC_ENCODING_STATS], &segment_parameters->ts_ldpc_encode);
+      merge_single_meas(&ue->phy_cpu_stats.cpu_time_stats[ULSCH_LDPC_ENCODING_STATS], &segment_parameters->ts_ldpc_encode);
     }
   }
 

@@ -17,8 +17,7 @@
 #include "common/utils/assertions.h"
 #include "common/utils/nr/nr_common.h"
 #include "PHY/nr_phy_common/inc/nr_phy_common.h"
-#include "PHY/NR_TRANSPORT/nr_transport_common_proto.h"
-#include "PHY/NR_TRANSPORT/nr_sch_dmrs.h"
+#include "PHY/nr_phy_common/inc/nr_sch_dmrs.h"
 #include "PHY/defs_nr_common.h"
 #include "PHY/TOOLS/tools_defs.h"
 #include "executables/nr-softmodem.h"
@@ -30,7 +29,6 @@
 #include <math.h>
 
 #define MAX_RE_PER_SYMBOL_IN_ALLOC (275 * 12)
-#define MAX_NLQM (4 * 8)
 #define MAX_UCI_CODED_BITS 1024
 
 //#define DEBUG_PUSCH_MAPPING
@@ -1268,39 +1266,17 @@ void nr_tx_rotation_and_ofdm_mod(const uint8_t slot,
                                  bool no_phase_pre_comp)
 {
   const int N_RB = (linktype == link_type_sl) ? frame_parms->N_RB_SL : frame_parms->N_RB_UL;
-
-  for (int i = 0; i < frame_parms->symbols_per_slot; i++) {
-    if (was_symbol_used[i] == false)
-      continue;
-    for (int ap = 0; ap < n_antenna_ports; ap++) {
-      // Phase compensation
-      if (!no_phase_pre_comp)
-        apply_nr_rotation_TX(frame_parms, txdataF[ap], frame_parms->symbol_rotation[linktype], slot, N_RB, i, 1);
-      // Inverse FFT shift: L1 fills txdataF FFT shifted, the IDFT needs the native FFT layout
-      fftshift_inverse_inplace(txdataF[ap] + i * frame_parms->ofdm_symbol_size,
-                               N_RB * NR_NB_SC_PER_RB,
-                               frame_parms->ofdm_symbol_size);
-    }
-  }
+  const c16_t *rotation = no_phase_pre_comp ? NULL : frame_parms->symbol_rotation[linktype];
 
   for (int ap = 0; ap < n_antenna_ports; ap++) {
-    if (frame_parms->Ncp == 1) { // extended cyclic prefix
-      for (int i = 0; i < frame_parms->symbols_per_slot; i++) {
-        if (was_symbol_used[i] == false) {
-          memset(&txdata[ap][(frame_parms->ofdm_symbol_size + frame_parms->nb_prefix_samples) * i],
-                 0,
-                 (frame_parms->nb_prefix_samples + frame_parms->ofdm_symbol_size) * sizeof(int32_t));
-          continue;
-        }
-        PHY_ofdm_mod((int *)&txdataF[ap][frame_parms->ofdm_symbol_size * i],
-                     (int *)&txdata[ap][frame_parms->ofdm_symbol_size * i],
-                     frame_parms->ofdm_symbol_size,
-                     1,
-                     frame_parms->nb_prefix_samples,
-                     CYCLIC_PREFIX);
-      }
-    } else { // normal cyclic prefix
-      nr_normal_prefix_mod(txdataF[ap], txdata[ap], frame_parms->symbols_per_slot, frame_parms, slot, was_symbol_used);
+    c16_t *out = txdata[ap];
+    for (int i = 0; i < frame_parms->symbols_per_slot; i++) {
+      const int len = get_samples_symbol_duration(frame_parms, slot, i, 1);
+      if (was_symbol_used[i])
+        nr_ofdm_mod_symbol(frame_parms, rotation, N_RB, slot, i, txdataF[ap] + i * frame_parms->ofdm_symbol_size, out);
+      else
+        memset(out, 0, len * sizeof(c16_t));
+      out += len;
     }
   }
 }

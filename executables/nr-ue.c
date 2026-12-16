@@ -27,7 +27,6 @@
 #include "position_interface.h"
 #include "nr_phy_common.h"
 #include "PHY/MODULATION/nr_modulation.h"
-#include "common/utils/time_manager/time_manager.h"
 #include "log.h"
 
 /*
@@ -87,14 +86,16 @@
  *
  */
 
-static void start_process_slot_tx(void* arg) {
+void start_process_slot_tx(void* arg) {
   notifiedFIFO_elt_t *newTx = arg;
   nr_rxtx_thread_data_t *curMsgTx = NotifiedFifoData(newTx);
   int num_ul_actors = get_nrUE_params()->num_ul_actors;
   if (num_ul_actors > 0) {
     pushNotifiedFIFO(&curMsgTx->ul_actors[curMsgTx->proc.nr_slot_tx % num_ul_actors].fifo, newTx);
   } else {
+    // inline: the actor thread is not there to free the message
     newTx->processingFunc(curMsgTx);
+    delNotifiedFIFO_elt(newTx);
   }
 }
 
@@ -102,6 +103,7 @@ static size_t dump_L1_UE_meas_stats(PHY_VARS_NR_UE *ue, char *output, size_t max
 {
   const char *begin = output;
   const char *end = output + max_len;
+  output += print_meas_log_header(NULL, NULL, output, end - output, cpu_meas_enabled);
   for (int i = 0; i < MAX_CPU_STAT_TYPE; i++) {
     output += print_meas_log(&ue->phy_cpu_stats.cpu_time_stats[i],
                              ue->phy_cpu_stats.cpu_time_stats[i].meas_name,
@@ -113,7 +115,7 @@ static size_t dump_L1_UE_meas_stats(PHY_VARS_NR_UE *ue, char *output, size_t max
   return output - begin;
 }
 
-static void *nrL1_UE_stats_thread(void *param)
+void *nrL1_UE_stats_thread(void *param)
 {
   PHY_VARS_NR_UE *ue = (PHY_VARS_NR_UE *) param;
   const int max_len = 16384;
@@ -137,8 +139,8 @@ static void *nrL1_UE_stats_thread(void *param)
   return NULL;
 }
 
-static int determine_N_TA_offset(PHY_VARS_NR_UE *ue) {
-  if (ue->sl_mode == 2)
+int determine_N_TA_offset(PHY_VARS_NR_UE *ue) {
+  if (ue->sl_mode == SL_MODE2_SUPPORTED)
     return 0;
   else {
     int N_TA_offset = ue->nrUE_config.cell_config.N_TA_offset;
@@ -211,7 +213,7 @@ static void UE_synch(void *arg) {
 
   const NR_DL_FRAME_PARMS *fp = &UE->frame_parms;
   nr_initial_sync_t ret = {0};
-  if (UE->sl_mode == 2) {
+  if (UE->sl_mode == SL_MODE2_SUPPORTED) {
     fp = &UE->SL_UE_PHY_PARAMS.sl_frame_params;
     ret = sl_nr_slss_search(UE, &syncD->proc, SL_NR_SSB_REPETITION_IN_FRAMES, syncD->input_sz, syncD->input);
   } else {
@@ -220,7 +222,8 @@ static void UE_synch(void *arg) {
 
   if (ret.cell_detected) {
     syncD->rx_offset = ret.rx_offset;
-    const int freq_offset = UE->common_vars.freq_offset; // frequency offset computed with pss in initial sync
+    const int freq_offset = UE->sl_mode == SL_MODE2_SUPPORTED ? UE->SL_UE_PHY_PARAMS.sync_params.freq_offset
+                                                            : UE->common_vars.freq_offset;
     const int hw_slot_offset =
         ((ret.rx_offset * 2) / fp->samples_per_subframe * fp->slots_per_subframe)
         + round((float)((ret.rx_offset * 2) % fp->samples_per_subframe) / fp->samples_per_slot0);
@@ -269,7 +272,7 @@ static uint num_dl_symbols_slot(const fapi_nr_config_request_t *cfg, int nr_slot
   return current_slot->num_dl_ul_symbols_list.num_dl;
 }
 
-static int nr_ue_slot_select(const fapi_nr_config_request_t *cfg, int nr_slot)
+int nr_ue_slot_select(const fapi_nr_config_request_t *cfg, int nr_slot)
 {
   if (cfg->cell_config.frame_duplex_type == FDD)
     return NR_UPLINK_SLOT | NR_DOWNLINK_SLOT;
@@ -291,6 +294,7 @@ static int nr_ue_slot_select(const fapi_nr_config_request_t *cfg, int nr_slot)
   return NR_MIXED_SLOT;
 }
 
+/* txp NULL: nothing is transmitted in the slot, the reorder ring counts the write without adding samples */
 static void RU_write(nr_rxtx_thread_data_t *rxtxD, bool sl_tx_action, c16_t **txp)
 {
   int writeBlockSize = rxtxD->writeBlockSize;
@@ -302,7 +306,7 @@ static void RU_write(nr_rxtx_thread_data_t *rxtxD, bool sl_tx_action, c16_t **tx
   const UE_nr_rxtx_proc_t *proc = &rxtxD->proc;
 
   const NR_DL_FRAME_PARMS *fp = &UE->frame_parms;
-  if (UE->sl_mode == 2)
+  if (UE->sl_mode == SL_MODE2_SUPPORTED)
     fp = &UE->SL_UE_PHY_PARAMS.sl_frame_params;
 
   int slot = proc->nr_slot_tx;
@@ -315,7 +319,7 @@ static void RU_write(nr_rxtx_thread_data_t *rxtxD, bool sl_tx_action, c16_t **tx
       flags = TX_BURST_MIDDLE;
     // In case of Sidelink, USRP write needed only in case transmission
     // needs to be done in this slot and not based on tdd ULDL configuration.
-    } else if (UE->sl_mode == 2) {
+    } else if (UE->sl_mode == SL_MODE2_SUPPORTED) {
       if (sl_tx_action)
         flags = TX_BURST_START_AND_END;
     } else {
@@ -376,12 +380,12 @@ static void RU_write(nr_rxtx_thread_data_t *rxtxD, bool sl_tx_action, c16_t **tx
 
     writeTimestamp += num_zero_samples;
     writeBlockSize -= num_zero_samples;
-    for (int ant = 0; ant < fp->nb_antennas_tx; ant++)
+    for (int ant = 0; txp && ant < fp->nb_antennas_tx; ant++)
       txp[ant] += num_zero_samples;
   }
 
   // pre-compensate UL frequency offset
-  if (flags != TX_BURST_INVALID && get_nrUE_params()->cont_fo_comp) {
+  if (txp && flags != TX_BURST_INVALID && get_nrUE_params()->cont_fo_comp) {
     double ul_freq_offset = -UE->freq_offset * ((double)fp->ul_CarrierFreq / (double)fp->dl_CarrierFreq);
     if (get_nrUE_params()->cont_fo_comp == 2) // different from LO frequency error compensation, Doppler UL pre-compensation has to be negative
       ul_freq_offset = -ul_freq_offset;
@@ -408,6 +412,7 @@ void processSlotTX(void *arg)
   PHY_VARS_NR_UE *UE = rxtxD->UE;
   nr_phy_data_tx_t phy_data = {0};
   bool sl_tx_action = false;
+  bool transmit = true; // false: no signal in this slot
 
   if (UE->if_inst)
     UE->if_inst->slot_indication(UE->Mod_id, true);
@@ -421,7 +426,7 @@ void processSlotTX(void *arg)
   }
 
   if (proc->tx_slot_type == NR_UPLINK_SLOT || proc->tx_slot_type == NR_MIXED_SLOT) {
-    if (UE->sl_mode == 2 && proc->tx_slot_type == NR_SIDELINK_SLOT) {
+    if (UE->sl_mode == SL_MODE2_SUPPORTED && proc->tx_slot_type == NR_SIDELINK_SLOT) {
       // trigger L2 to run ue_sidelink_scheduler thru IF module
       if (UE->if_inst != NULL && UE->if_inst->sl_indication != NULL) {
         start_meas(&UE->ue_ul_indication_stats);
@@ -438,17 +443,16 @@ void processSlotTX(void *arg)
         UE->if_inst->sl_indication(&sl_indication);
         stop_meas(&UE->ue_ul_indication_stats);
       }
-      dynamic_barrier_join(rxtxD->next_barrier);
-
-      if (phy_data.sl_tx_action) {
-
+      if (phy_data.sl_tx_action)
         AssertFatal((phy_data.sl_tx_action >= SL_NR_CONFIG_TYPE_TX_PSBCH &&
                      phy_data.sl_tx_action < SL_NR_CONFIG_TYPE_TX_MAXIMUM), "Incorrect SL TX Action Scheduled\n");
 
-        phy_procedures_nrUE_SL_TX(UE, proc, &phy_data, txp);
-
-        sl_tx_action = true;
-      }
+      // Always run the SL TX chain: it generates a channel when one is scheduled,
+      // and in all cases its OFDM modulator rewrites this slot's txData (zeroing the
+      // symbols we don't use), so we never re-radiate the stale waveform left in the
+      // buffer by a previous frame. Mirrors the NR UL path.
+      phy_procedures_nrUE_SL_TX(UE, proc, &phy_data, txp);
+      sl_tx_action = (phy_data.sl_tx_action != 0);
 
     } else {
       // trigger L2 to run ue_scheduler thru IF module
@@ -465,12 +469,20 @@ void processSlotTX(void *arg)
       }
       dynamic_barrier_join(rxtxD->next_barrier);
 
-      phy_procedures_nrUE_TX(UE, proc, &phy_data, txp);
+      transmit = phy_procedures_nrUE_TX(UE, proc, &phy_data, txp);
     }
   } else {
     dynamic_barrier_join(rxtxD->next_barrier);
+    transmit = UE->sl_mode == SL_MODE2_SUPPORTED; // DL slot
   }
-  RU_write(rxtxD, sl_tx_action, txp);
+  // Note: SL non-transmit slots used to leave a stale waveform in txData here (a
+  // previous frame's PSCCH), which the peer kept decoding. This was previously
+  // worked around with an explicit memset of txp; it is now handled by always
+  // calling phy_procedures_nrUE_SL_TX() above, whose OFDM modulator zeros this
+  // slot's txData when no channel is scheduled.
+  RU_write(rxtxD, sl_tx_action, transmit ? txp : NULL);
+  if (UE->sl_mode == SL_MODE2_SUPPORTED && proc->tx_slot_type == NR_SIDELINK_SLOT)
+    dynamic_barrier_join(rxtxD->next_barrier);
   TracyCZoneEnd(ctx);
 }
 
@@ -568,7 +580,7 @@ static int handle_sync_req_from_mac(PHY_VARS_NR_UE *UE, Actor_t *dl_actors, Acto
 }
 
 /** @brief Process what RRC thread sent to MAC */
-static void nr_ue_dequeue_rrc_to_mac_msgs(PHY_VARS_NR_UE *UE)
+void nr_ue_dequeue_rrc_to_mac_msgs(PHY_VARS_NR_UE *UE)
 {
   do {
     notifiedFIFO_elt_t *elt = pollNotifiedFIFO(&get_mac_inst(UE->Mod_id)->input_nf);
@@ -580,16 +592,17 @@ static void nr_ue_dequeue_rrc_to_mac_msgs(PHY_VARS_NR_UE *UE)
   } while (true);
 }
 
-static int UE_dl_preprocessing(PHY_VARS_NR_UE *UE,
-                               const UE_nr_rxtx_proc_t *proc,
-                               int *tx_wait_for_dlsch,
-                               nr_phy_data_t *phy_data,
-                               bool *stats_printed)
+int UE_dl_preprocessing(PHY_VARS_NR_UE *UE,
+                        const UE_nr_rxtx_proc_t *proc,
+                        int *tx_wait_for_dlsch,
+                        nr_phy_data_t *phy_data,
+                        bool *stats_printed,
+                        bool *sl_stats_printed)
 {
   TracyCZone(ctx, true);
   int sampleShift = INT_MAX;
   const NR_DL_FRAME_PARMS *fp = &UE->frame_parms;
-  if (UE->sl_mode == 2)
+  if (UE->sl_mode == SL_MODE2_SUPPORTED)
     fp = &UE->SL_UE_PHY_PARAMS.sl_frame_params;
 
   nr_ue_dequeue_rrc_to_mac_msgs(UE);
@@ -614,7 +627,7 @@ static int UE_dl_preprocessing(PHY_VARS_NR_UE *UE,
     }
 
     sampleShift = pbch_processing(UE, proc, phy_data);
-    pdcch_processing(UE, proc, phy_data);
+    pdcch_processing(UE, proc, phy_data,0);
     if (phy_data->dlsch[0].active
         && (phy_data->dlsch[0].rnti_type == TYPE_C_RNTI_ || phy_data->dlsch[0].rnti_type == TYPE_RA_RNTI_)) {
       // indicate to tx thread to wait for DLSCH decoding
@@ -636,12 +649,20 @@ static int UE_dl_preprocessing(PHY_VARS_NR_UE *UE,
     }
   }
 
-  if (UE->sl_mode == 2) {
+  if (UE->sl_mode == SL_MODE2_SUPPORTED) {
     if (proc->rx_slot_type == NR_SIDELINK_SLOT) {
       phy_data->sl_rx_action = 0;
+      nr_sl_print_phy_stats(UE, proc->frame_rx, proc->nr_slot_rx, sl_stats_printed);
       if (UE->if_inst != NULL && UE->if_inst->sl_indication != NULL) {
-        nr_sidelink_indication_t sl_indication;
-        nr_fill_sl_indication(&sl_indication, NULL, NULL, proc, UE, phy_data);
+        nr_sidelink_indication_t sl_indication = {.module_id = UE->Mod_id,
+                                                  .hfn_rx = proc->hfn_rx,
+                                                  .frame_rx = proc->frame_rx,
+                                                  .slot_rx = proc->nr_slot_rx,
+                                                  .hfn_tx = proc->hfn_tx,
+                                                  .frame_tx = proc->frame_tx,
+                                                  .slot_tx = proc->nr_slot_tx,
+                                                  .slot_type = SIDELINK_SLOT_TYPE_RX,
+                                                  .phy_data = phy_data};
         UE->if_inst->sl_indication(&sl_indication);
       }
 
@@ -650,7 +671,21 @@ static int UE_dl_preprocessing(PHY_VARS_NR_UE *UE,
         AssertFatal((phy_data->sl_rx_action >= SL_NR_CONFIG_TYPE_RX_PSBCH &&
                      phy_data->sl_rx_action < SL_NR_CONFIG_TYPE_RX_MAXIMUM), "Incorrect SL RX Action Scheduled\n");
 
-        sampleShift = psbch_pscch_processing(UE, proc, phy_data);
+        start_meas(&UE->SL_UE_PHY_PARAMS.phy_proc_sl_rx);
+        sampleShift = psbch_processing(UE, proc, phy_data);
+        psfch_processing(UE, proc, phy_data);
+        pscch_processing(UE, proc, phy_data);
+
+        /* A decoded SCI-1A replaces the action with the PSSCH reception it
+         * grants, so the feedback timing is only known once PSCCH is done. */
+        if (phy_data->sl_rx_action == SL_NR_CONFIG_TYPE_RX_PSSCH_SCI) {
+          // as for the DLSCH, indicate to the tx thread to wait for the decoding
+          // of this PSSCH before it answers with PSFCH
+          const int feedback_slot = nr_sl_psfch_feedback_abs_slot(phy_data, proc, fp->slots_per_frame);
+          if (feedback_slot >= 0)
+            tx_wait_for_dlsch[feedback_slot % fp->slots_per_frame]++;
+        }
+        stop_meas(&UE->SL_UE_PHY_PARAMS.phy_proc_sl_rx);
       }
     }
   } else
@@ -667,7 +702,9 @@ void UE_dl_processing(void *arg) {
   PHY_VARS_NR_UE    *UE   = rxtxD->UE;
   nr_phy_data_t *phy_data = &rxtxD->phy_data;
 
-  if (!UE->sl_mode)
+  if (UE->sl_mode == SL_MODE2_SUPPORTED)
+    pssch_processing(UE, proc, phy_data);
+  else
     pdsch_processing(UE, proc, phy_data);
 
   TracyCZoneEnd(ctx);
@@ -676,16 +713,11 @@ void UE_dl_processing(void *arg) {
 void dummyWrite(PHY_VARS_NR_UE *UE, openair0_timestamp_t timestamp, int writeBlockSize)
 {
   const NR_DL_FRAME_PARMS *fp = &UE->frame_parms;
-  if (UE->sl_mode == 2)
+  if (UE->sl_mode == SL_MODE2_SUPPORTED)
     fp = &UE->SL_UE_PHY_PARAMS.sl_frame_params;
 
-  c16_t *dummy_tx[fp->nb_antennas_tx];
-  c16_t dummy_tx_data[writeBlockSize];
-  memset(dummy_tx_data, 0, sizeof(dummy_tx_data));
-  for (int i = 0; i < fp->nb_antennas_tx; i++)
-    dummy_tx[i] = dummy_tx_data;
-
-  int tmp = nrue_ru_write(UE, timestamp, (void **)dummy_tx, writeBlockSize, fp->nb_antennas_tx, 4);
+  // no samples: silence
+  int tmp = nrue_ru_write_reorder(UE, timestamp, NULL, writeBlockSize, fp->nb_antennas_tx, 4);
   AssertFatal(writeBlockSize == tmp, "write to reorder function failed %d", tmp);
 }
 
@@ -696,7 +728,7 @@ static int compute_sync_size(PHY_VARS_NR_UE *UE)
   // two frames for initial sync
   int num_frames = 2;
   // In Sidelink worst case SL-SSB can be sent once in 16 frames
-  if (UE->sl_mode == 2) {
+  if (UE->sl_mode == SL_MODE2_SUPPORTED) {
     fp = &UE->SL_UE_PHY_PARAMS.sl_frame_params;
     num_frames = SL_NR_PSBCH_REPETITION_IN_FRAMES;
   }
@@ -746,20 +778,20 @@ static void readFrame(PHY_VARS_NR_UE *UE, openair0_timestamp_t *timestamp, int d
     free(rxp[0]);
 }
 
-static int sync_frame_start(int decoded_frame, int skipped_frames, int samples_per_frame, int *rx_offset)
+static int sync_frame_start(int next_frame, int samples_per_frame, int *rx_offset)
 {
   // Sometimes offset is negative meaning we need to skip ahead to next frame
   if (*rx_offset < 0) {
     *rx_offset += samples_per_frame;
-    decoded_frame++;
+    next_frame++;
   }
-  return (decoded_frame + skipped_frames) % MAX_FRAME_NUMBER;
+  return (next_frame) % MAX_FRAME_NUMBER;
 }
 
 static void syncInFrame(PHY_VARS_NR_UE *UE, openair0_timestamp_t *timestamp, int duration_rx_to_tx, openair0_timestamp_t rx_offset)
 {
   const NR_DL_FRAME_PARMS *fp = &UE->frame_parms;
-  if (UE->sl_mode == 2)
+  if (UE->sl_mode == SL_MODE2_SUPPORTED)
     fp = &UE->SL_UE_PHY_PARAMS.sl_frame_params;
 
   LOG_I(PHY, "Resynchronizing RX by %ld samples\n", rx_offset);
@@ -807,6 +839,12 @@ static inline int get_readBlockSize(uint16_t slot, const NR_DL_FRAME_PARMS *fp)
 
 void trs_freq_correction(PHY_VARS_NR_UE *ue, int cfo)
 {
+  // FD-UE: the Low-PHY owns the radio (shared by every instance); no retuning.
+  if (ue->fd_ifdevice) {
+    if (abs(cfo) > TRS_CFO_THRESH)
+      LOG_W(PHY, "CFO estimated (%d) from TRS exceeded threshold (%d), not corrected in FD-UE mode\n", cfo, TRS_CFO_THRESH);
+    return;
+  }
   if (abs(cfo) > TRS_CFO_THRESH) {
     LOG_A(PHY, "CFO estimated (%d) from TRS exceeded threshold (%d). Adjusting radio CF\n", cfo, TRS_CFO_THRESH);
     ue->freq_offset += cfo;
@@ -836,9 +874,9 @@ static int parse_actor_affinity(const char *params, int *cores, int max_cores)
 }
 
 /* Assign one core from the shared pool to each DL actor, then each UL actor.
- * If a spare remains, pin SYNC too. Leave everyone at -1 when actor-affinity is unset.
- * The actors are UE_thread-owned stack arrays: they live exactly as long as the thread. */
-static void init_ue_actors(Actor_t *sync_actor, Actor_t *dl_actors, Actor_t *ul_actors)
+ * If a spare remains, pin SYNC too (sync_actor may be NULL: none). Leave everyone at
+ * -1 when actor-affinity is unset. The actors live as long as the thread owning them. */
+void init_ue_actors(Actor_t *sync_actor, Actor_t *dl_actors, Actor_t *ul_actors)
 {
   const nrUE_params_t *p = get_nrUE_params();
   const int need = p->num_dl_actors + p->num_ul_actors;
@@ -853,7 +891,8 @@ static void init_ue_actors(Actor_t *sync_actor, Actor_t *dl_actors, Actor_t *ul_
 
   int idx = 0;
   const int sync_core = (have > need) ? cores[need] : -1;
-  init_actor(sync_actor, "SYNC_", sync_core);
+  if (sync_actor)
+    init_actor(sync_actor, "SYNC_", sync_core);
 
   for (int i = 0; i < p->num_dl_actors; i++) {
     const int core = (have > 0) ? cores[idx++] : -1;
@@ -882,7 +921,7 @@ void *UE_thread(void *arg)
   enum stream_status_e stream_status = STREAM_STATUS_UNSYNC;
   fapi_nr_config_request_t *cfg = &UE->nrUE_config;
   sl_nr_phy_config_request_t *sl_cfg = NULL;
-  if (UE->sl_mode == 2) {
+  if (UE->sl_mode == SL_MODE2_SUPPORTED) {
     fp = &UE->SL_UE_PHY_PARAMS.sl_frame_params;
     sl_cfg = &UE->SL_UE_PHY_PARAMS.sl_config;
   }
@@ -926,6 +965,8 @@ void *UE_thread(void *arg)
   // out-of-sync RRC timer tick frame/hfn (see out_of_sync_rrc_timer_tick())
   int out_of_sync_rrc_tick_frame = 0, out_of_sync_rrc_tick_hfn = 0;
   bool out_of_sync_rrc_tick_seeded = false;
+  // --ue-start-spacing: UE instance i starts its first cell search after i times this duration, in received samples
+  int start_frames_left = UE->Mod_id * get_nrUE_params()->ue_start_spacing_ms / 10;
 
   for(int i = 0; i < NUM_PROCESS_SLOT_TX_BARRIERS; i++) {
     dynamic_barrier_init(&UE->process_slot_tx_barriers[i]);
@@ -934,8 +975,9 @@ void *UE_thread(void *arg)
   int intialSyncOffset = 0;
   openair0_timestamp_t sync_timestamp;
   bool stats_printed = false;
+  bool sl_stats_printed = false;
 
-  if (get_softmodem_params()->sync_ref && UE->sl_mode == 2) {
+  if (get_softmodem_params()->sync_ref && UE->sl_mode == SL_MODE2_SUPPORTED) {
     UE->is_synchronized = 1;
   } else {
     //warm up the RF board
@@ -961,17 +1003,39 @@ void *UE_thread(void *arg)
           if (UE->sl_mode == SL_MODE2_SUPPORTED)
             decoded_frame_rx = UE->SL_UE_PHY_PARAMS.sync_params.DFN;
           else {
-            // We must wait the RRC layer decoded the MIB and sent us the frame number
-            notifiedFIFO_elt_t *elt = pullNotifiedFIFO(&mac->input_nf);
-            AssertFatal(elt != NULL, "fifo error while waiting for MIB");
-            process_msg_rcc_to_mac(NotifiedFifoData(elt), UE->Mod_id);
-            delNotifiedFIFO_elt(elt);
+            // Wait for RRC to send the decoded MIB with the frame number. Messages
+            // RRC queued during the search come first: process them in order.
+            bool mib_received = false;
+            while (!mib_received) {
+              notifiedFIFO_elt_t *elt = pullNotifiedFIFO(&mac->input_nf);
+              AssertFatal(elt != NULL, "fifo error while waiting for MIB");
+              nr_mac_rrc_message_t *msg = NotifiedFifoData(elt);
+              mib_received = msg->payload_type == NR_MAC_RRC_CONFIG_MIB;
+              process_msg_rcc_to_mac(msg, UE->Mod_id);
+              delNotifiedFIFO_elt(elt);
+            }
             decoded_frame_rx = mac->mib_frame;
           }
-          LOG_A(PHY, "UE synchronized! decoded_frame_rx=%d skipped_frames=%d\n", decoded_frame_rx, skipped_frames);
+          int decoded_frame_offset = 0;
+          if (UE->sl_mode == SL_MODE2_SUPPORTED) {
+            const int samples_per_frame = UE->SL_UE_PHY_PARAMS.sl_frame_params.samples_per_frame;
+            const int ssb_offset = UE->SL_UE_PHY_PARAMS.sync_params.ssb_offset;
+            decoded_frame_offset = ssb_offset / samples_per_frame;
+            AssertFatal(decoded_frame_offset >= 0 && decoded_frame_offset < SL_NR_PSBCH_REPETITION_IN_FRAMES,
+                        "Invalid sidelink synchronization frame offset %d (SSB sample offset %d)\n",
+                        decoded_frame_offset,
+                        ssb_offset);
+          }
+          LOG_A(PHY,
+                "UE synchronized! decoded_frame_rx=%d skipped_frames=%d decoded_frame_offset=%d\n",
+                decoded_frame_rx,
+                skipped_frames,
+                decoded_frame_offset);
           // shift the frame index with all the frames we trashed meanwhile we perform the synch search
           syncData_t *syncMsg = (syncData_t *)NotifiedFifoData(res);
-          decoded_frame_rx = sync_frame_start(decoded_frame_rx, skipped_frames, fp->samples_per_frame, &syncMsg->rx_offset);
+          decoded_frame_rx = sync_frame_start(decoded_frame_rx + skipped_frames - decoded_frame_offset,
+                                              fp->samples_per_frame,
+                                              &syncMsg->rx_offset);
           intialSyncOffset = syncMsg->rx_offset;
         }
         delNotifiedFIFO_elt(res);
@@ -990,7 +1054,7 @@ void *UE_thread(void *arg)
           }
         } else {
           readFrame(UE, &sync_timestamp, duration_rx_to_tx, compute_sync_size(UE), NULL);
-          const int num_frames_read = (UE->sl_mode == 2) ? SL_NR_PSBCH_REPETITION_IN_FRAMES : 2;
+          const int num_frames_read = (UE->sl_mode == SL_MODE2_SUPPORTED) ? SL_NR_PSBCH_REPETITION_IN_FRAMES : 2;
           skipped_frames += num_frames_read;
           out_of_sync_rrc_timer_tick(UE, num_frames_read, &out_of_sync_rrc_tick_frame, &out_of_sync_rrc_tick_hfn);
         }
@@ -1005,6 +1069,12 @@ void *UE_thread(void *arg)
     /* check if MAC has sent sync request */
     if (handle_sync_req_from_mac(UE, dl_actors, ul_actors) == 0)
       continue;
+
+    if (!UE->is_synchronized && start_frames_left > 0) {
+      readFrame(UE, &sync_timestamp, duration_rx_to_tx, compute_sync_size(UE), NULL);
+      start_frames_left -= 2;
+      continue;
+    }
 
     if (!UE->is_synchronized) {
       // seed the out-of-sync tick once from the last known synchronized frame/hfn:
@@ -1034,7 +1104,7 @@ void *UE_thread(void *arg)
       syncMsg->UE = UE;
       memset(&syncMsg->proc, 0, sizeof(syncMsg->proc));
       pushNotifiedFIFO(&sync_actor.fifo, Msg);
-      skipped_frames = UE->sl_mode == 2 ? SL_NR_PSBCH_REPETITION_IN_FRAMES : 2; // the capture for decoding
+      skipped_frames = UE->sl_mode == SL_MODE2_SUPPORTED ? SL_NR_PSBCH_REPETITION_IN_FRAMES : 2; // the capture for decoding
       out_of_sync_rrc_timer_tick(UE, skipped_frames, &out_of_sync_rrc_tick_frame, &out_of_sync_rrc_tick_hfn);
       syncRunning = true;
       continue;
@@ -1042,11 +1112,24 @@ void *UE_thread(void *arg)
 
     if (stream_status == STREAM_STATUS_UNSYNC) {
       stream_status = STREAM_STATUS_SYNCING;
-      syncInFrame(UE, &sync_timestamp, duration_rx_to_tx, intialSyncOffset);
+      /* The time drift during the frames of the initial sync is compensated now, in the jump to the frame start. Left to
+         the end of the first frame, the first SSB was received with the whole drift: beyond the cyclic prefix it could
+         still be decoded, with a timing estimate that is wrong and that replaced this compensation */
+      const double time_sync_I = get_nrUE_params()->time_sync_I;
+      const int sync_drift = -round(skipped_frames * UE->max_pos_acc * time_sync_I);
+      int sync_offset = intialSyncOffset - sync_drift;
+      if (sync_offset < 0) {
+        sync_offset += fp->samples_per_frame;
+        decoded_frame_rx = (decoded_frame_rx + 1) % MAX_FRAME_NUMBER;
+      }
+      syncInFrame(UE, &sync_timestamp, duration_rx_to_tx, sync_offset);
       nrue_ru_write_reorder_clear_context(UE);
-      shiftForNextFrame = -(skipped_frames)*UE->max_pos_acc
-                          * get_nrUE_params()->time_sync_I; // compensate for the time drift that happened during initial sync
-      LOG_I(PHY, "max_pos_acc = %d, shiftForNextFrame = %d\n", UE->max_pos_acc, shiftForNextFrame);
+      shiftForNextFrame = -round(UE->max_pos_acc * time_sync_I);
+      LOG_I(PHY,
+            "max_pos_acc = %d, drift during the initial sync %d samples (%d frames)\n",
+            UE->max_pos_acc,
+            sync_drift,
+            skipped_frames);
       // read in first symbol
       int ret = nrue_ru_read(UE,
                              &sync_timestamp,
@@ -1063,7 +1146,7 @@ void *UE_thread(void *arg)
         decoded_hfn_rx++;
       // we do ++ first in the regular processing, so it will be begin of frame;
       absolute_slot = (decoded_hfn_rx * MAX_FRAME_NUMBER + decoded_frame_rx) * nb_slot_frame - 1;
-      if (UE->sl_mode == 2) {
+      if (UE->sl_mode == SL_MODE2_SUPPORTED) {
         // Set to the slot where the SL-SSB was decoded
         absolute_slot += UE->SL_UE_PHY_PARAMS.sync_params.slot_offset;
       }
@@ -1097,10 +1180,6 @@ void *UE_thread(void *arg)
     absolute_slot++;
     TracyCFrameMark;
 
-    // pretend we have 1 iq sample per slot
-    // and so nb_slot_frame * 100 iq samples per second (1 frame being 10ms)
-    time_manager_iq_samples(1, nb_slot_frame * 100);
-
     int slot_nr = absolute_slot % nb_slot_frame;
     nr_rxtx_thread_data_t curMsg = {0};
     curMsg.UE=UE;
@@ -1112,9 +1191,36 @@ void *UE_thread(void *arg)
     curMsg.proc.hfn_rx      = (absolute_slot / nb_slot_frame) / MAX_FRAME_NUMBER;
     curMsg.proc.hfn_tx      = ((absolute_slot + duration_rx_to_tx) / nb_slot_frame) / MAX_FRAME_NUMBER;
     if (UE->received_config_request) {
-      if (UE->sl_mode) {
+      if (UE->sl_mode == SL_MODE2_SUPPORTED) {
+        NR_UE_MAC_INST_t *mac = get_mac_inst(UE->Mod_id);
+        uint8_t pool_id = 0;
+
+        // Temporarily setting this to this initial NON_NR_SIDELINK_SLOT slot type.
+        // Later we should properly determine if the current slot is an NR_DOWNLINK_SLOT, NR_UPLINK_SLOT, or NR_MIXED_SLOT
         curMsg.proc.rx_slot_type = sl_nr_ue_slot_select(sl_cfg, curMsg.proc.nr_slot_rx, TDD);
         curMsg.proc.tx_slot_type = sl_nr_ue_slot_select(sl_cfg, curMsg.proc.nr_slot_tx, TDD);
+
+        SL_ResourcePool_params_t *sl_tx_rsrc_pool = mac->SL_MAC_PARAMS->sl_TxPool[pool_id];
+        uint16_t phy_map_sz_tx = ((sl_tx_rsrc_pool->phy_sl_bitmap.size << 3) - sl_tx_rsrc_pool->phy_sl_bitmap.bits_unused);
+        bool sl_tx_slot = is_sl_slot(mac, &sl_tx_rsrc_pool->phy_sl_bitmap, phy_map_sz_tx, absolute_slot + duration_rx_to_tx);
+        if (sl_tx_slot) {
+          frameslot_t frame_slot_tx;
+          frame_slot_tx.frame = curMsg.proc.frame_tx;
+          frame_slot_tx.slot = curMsg.proc.nr_slot_tx;
+          validate_selected_sl_slot(mac, true, false, mac->SL_MAC_PARAMS->sl_TDD_config, frame_slot_tx);
+          curMsg.proc.tx_slot_type = NR_SIDELINK_SLOT;
+        }
+
+        SL_ResourcePool_params_t *sl_rx_rsrc_pool = mac->SL_MAC_PARAMS->sl_RxPool[pool_id];
+        uint16_t phy_map_sz_rx = ((sl_rx_rsrc_pool->phy_sl_bitmap.size << 3) - sl_rx_rsrc_pool->phy_sl_bitmap.bits_unused);
+        bool sl_rx_slot = is_sl_slot(mac, &sl_rx_rsrc_pool->phy_sl_bitmap, phy_map_sz_rx, absolute_slot);
+        if (sl_rx_slot) {
+          frameslot_t frame_slot_rx;
+          frame_slot_rx.frame = curMsg.proc.frame_rx;
+          frame_slot_rx.slot = curMsg.proc.nr_slot_rx;
+          validate_selected_sl_slot(mac, false, true, mac->SL_MAC_PARAMS->sl_TDD_config, frame_slot_rx);
+          curMsg.proc.rx_slot_type = NR_SIDELINK_SLOT;
+        }
       } else {
         curMsg.proc.rx_slot_type = nr_ue_slot_select(cfg, curMsg.proc.nr_slot_rx);
         curMsg.proc.tx_slot_type = nr_ue_slot_select(cfg, curMsg.proc.nr_slot_tx);
@@ -1217,13 +1323,15 @@ void *UE_thread(void *arg)
     _Static_assert(offsetof(nr_phy_data_t, phy_pdcch_config) == 0, "phy_pdcch_config must be the first field");
     phy_data_rx->phy_pdcch_config.nb_search_space = 0;
     memset(&phy_data_rx->dlsch_config, 0, sizeof(*phy_data_rx) - offsetof(nr_phy_data_t, dlsch_config));
-    int ret = UE_dl_preprocessing(UE, &curMsgRx->proc, tx_wait_for_dlsch, &curMsgRx->phy_data, &stats_printed);
+    int ret = UE_dl_preprocessing(UE, &curMsgRx->proc, tx_wait_for_dlsch, &curMsgRx->phy_data, &stats_printed, &sl_stats_printed);
     if (ret != INT_MAX)
       shiftForNextFrame = ret;
     if (num_dl_actors > 0) {
       pushNotifiedFIFO(&dl_actors[curMsg.proc.nr_slot_rx % num_dl_actors].fifo, newRx);
     } else {
+      // inline: the actor thread is not there to free the message
       newRx->processingFunc(curMsgRx);
+      delNotifiedFIFO_elt(newRx);
     }
 
     // apply new NTN timing information

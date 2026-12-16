@@ -27,6 +27,7 @@
 #include "nfapi/oai_integration/vendor_ext.h"
 #include "bits.h"
 #include "nfapi/open-nFAPI/fapi/inc/nr_fapi_p5_utils.h"
+#include "PHY/nr_phy_common/inc/nr_phy_common.h"
 
 //#define DEBUG_NR_ULSCHSIM
 
@@ -81,20 +82,24 @@ int main(int argc, char **argv)
   uint16_t nb_rb = 50;
   uint8_t Imcs = 9;
   uint8_t Nl = 1;
-  uint8_t max_ldpc_iterations = 5;
+  uint8_t max_ldpc_iterations = 6;
   uint8_t mcs_table = 0;
+  int nb_tb = 1; // transport blocks decoded together in one decoder call
+  int n_threads = 0; // thread pool threads, 0: decoding in the calling thread
+  int alt_mcs = -1, alt_nb_rb = 0; // -A: second PUSCH, in every other trial
+  bool lbrm = false; // -L: limited buffer rate matching
 
   double DS_TDL = .03;
 
   if ((uniqCfg = load_configmodule(argc, argv, CONFIG_ENABLECMDLINEONLY)) == 0) {
-    exit_fun("[NR_ULSCHSIM] Error, configuration module init failed\n");
+    fprintf(stderr, "configuration module init failed\n");
+    return -1;
   }
 
   randominit();
 
   int c;
-  while ((c = getopt(argc, argv, "--:O:hg:n:s:S:py:z:M:N:R:F:m:l:q:r:W:")) != -1) {
-
+  while ((c = getopt(argc, argv, "--:O:hg:n:s:S:py:z:M:N:R:F:m:l:q:r:W:I:T:C:A:L")) != -1) {
     /* ignore long options starting with '--', option '-O' and their arguments that are handled by configmodule */
     /* with this opstring getopt returns 1 for non-option arguments, refer to 'man 3 getopt' */
     if (c == 1 || c == '-' || c == 'O')
@@ -225,6 +230,26 @@ int main(int argc, char **argv)
         nb_symb_sch = atoi(optarg);
         break;
 
+      case 'I':
+        max_ldpc_iterations = atoi(optarg);
+        break;
+
+      case 'T':
+        nb_tb = atoi(optarg);
+        break;
+
+      case 'C':
+        n_threads = atoi(optarg);
+        break;
+
+      case 'A':
+        AssertFatal(sscanf(optarg, "%d,%d", &alt_mcs, &alt_nb_rb) >= 1 && alt_mcs >= 0, "-A %s: <MCS>[,<RBs>]\n", optarg);
+        break;
+
+      case 'L':
+        lbrm = true;
+        break;
+
       case 'q':
         mcs_table = atoi(optarg);
         break;
@@ -241,12 +266,16 @@ int main(int argc, char **argv)
             "%s -h(elp) -g channel_model -n n_frames -s snr0 -S snr1 -p(extended_prefix) -y TXant -z RXant -M -N cell_id -R -F "
             "input_filename -m -l -r\n",
             argv[0]);
+        printf("-A <MCS>[,<RBs>] Second PUSCH (RBs default: -r), in every other trial; the BLER of each is printed\n");
+        printf("-C Number of threads of the thread pool (default 0: decoding in the calling thread)\n");
         printf("-F Input filename (.txt format) for RX conformance testing\n");
         printf(
             "-g [A,B,C,D,E,F,G] Use 3GPP SCM (A,B,C,D) or 36-101 (E-EPA,F-EVA,G-ETU) models (ignores delay spread and Ricean "
             "factor)\n");
         printf("-h This message\n");
+        printf("-I Maximum LDPC decoder iterations\n");
         printf("-l number of symbol\n");
+        printf("-L Limited buffer rate matching, TBS_LBRM from -R, -W and -q (TS 38.212 5.4.2.1)\n");
         printf("-m MCS\n");
         printf("-M Multiple SSB positions in burst\n");
         printf("-n Number of frames to simulate\n");
@@ -256,6 +285,8 @@ int main(int argc, char **argv)
         printf("-R N_RB_UL\n");
         printf("-s Starting SNR, runs from SNR0 to SNR0 + 5 dB.  If n_frames is 1 then just SNR is simulated\n");
         printf("-S Ending SNR, runs from SNR0 to SNR1\n");
+        printf("-T Number of transport blocks per decoder call, each with its own noise (default 1). With more than one,\n");
+        printf("   they are also decoded one per call: decoding times compared, exit status 1 if the results differ\n");
         printf("-W number of layer\n");
         printf("-y Number of TX antennas used in eNB\n");
         printf("-z Number of RX antennas used in UE\n");
@@ -293,7 +324,7 @@ int main(int argc, char **argv)
   RC.gNB[0] = calloc_or_fail(1, sizeof(PHY_VARS_gNB));
   PHY_VARS_gNB *gNB = RC.gNB[0];
 
-  initTpool("n", &gNB->threadPool, true);
+  initFloatingCoresTpool(n_threads, &gNB->threadPool, false, "gNB-tpool");
   frame_parms = &gNB->frame_parms; //to be initialized I suppose (maybe not necessary for PBCH)
   frame_parms->N_RB_DL = N_RB_DL;
   frame_parms->N_RB_UL = N_RB_UL;
@@ -346,150 +377,233 @@ int main(int argc, char **argv)
   NR_UL_gNB_HARQ_t *harq_process_gNB = ulsch_gNB->harq_process;
   ulsch_gNB->harq_pid = 0;
   nfapi_nr_pusch_pdu_t *rel15_ul = &harq_process_gNB->ulsch_pdu;
-  NR_gNB_PUSCH *pusch_vars = &gNB->pusch_vars[UE_id];
 
   nr_phy_data_tx_t phy_data = {0};
   NR_UE_ULSCH_t *ulsch_ue = &phy_data.ulsch;
 
-  mod_order = nr_get_Qm_ul(Imcs, mcs_table);
-  code_rate = nr_get_code_rate_ul(Imcs, mcs_table);
-  available_bits = nr_get_G(nb_rb, nb_symb_sch, nb_re_dmrs, length_dmrs, 0, mod_order, Nl);
-  TBS = nr_compute_tbs(mod_order,code_rate, nb_rb, nb_symb_sch, nb_re_dmrs*length_dmrs, 0, 0, Nl);
-  pusch_vars->uci_info.G_ulsch = available_bits;
-  printf("\nAvailable bits %u TBS %u mod_order %d\n", available_bits, TBS, mod_order);
-
-  /////////// setting rel15_ul parameters ///////////
-  rel15_ul->rb_size             = nb_rb;
-  rel15_ul->nr_of_symbols       = nb_symb_sch;
-  rel15_ul->qam_mod_order       = mod_order;
-  rel15_ul->mcs_index           = Imcs;
-  rel15_ul->pusch_data.rv_index = rvidx;
-  rel15_ul->ul_dmrs_symb_pos    = nb_re_dmrs;
-  rel15_ul->dmrs_config_type = pusch_dmrs_type1;
-  rel15_ul->num_dmrs_cdm_grps_no_data = 1;
-  rel15_ul->nrOfLayers          = Nl;
-  rel15_ul->target_code_rate    = code_rate;
-  rel15_ul->pusch_data.tb_size  = TBS>>3;
-  rel15_ul->maintenance_parms_v3.ldpcBaseGraph = get_BG(TBS, code_rate);
-  int bits = count_bits64_with_mask(rel15_ul->ul_dmrs_symb_pos, rel15_ul->start_symbol_index, rel15_ul->nr_of_symbols);
-  AssertFatal(length_dmrs == bits, "length_dmrs %d bits %d\n", length_dmrs, bits);
-  rel15_ul->pdu_bit_map = PUSCH_PDU_BITMAP_PUSCH_DATA;
-  ///////////////////////////////////////////////////
-
-  double modulated_input[16 * 68 * 384]; // [hna] 16 segments, 68*Zc
-  short channel_output_uncoded[16 * 68 * 384];
+  // PUSCH 0 from -m and -r; with -A a second one, used in every other trial. Each is encoded once, in its own UE HARQ
+  // process, so the decoder sees transport blocks with different numbers of code blocks C one after the other. With
+  // limited buffer rate matching (-L) their circular buffers differ too: Ncb = min(N, 3 TBS_LBRM / (2 C)) (TS 38.212
+  // §5.4.2.1).
+  typedef struct {
+    int mcs, nb_rb;
+    unsigned int G, TBS;
+    nfapi_nr_pusch_pdu_t pdu; // gNB side
+    NR_UL_UE_HARQ_t *ue_harq; // encoder output f
+    int n_tb, n_errors; // per SNR
+  } ulschsim_pusch_t;
+  const int nb_pusch = alt_mcs >= 0 ? 2 : 1;
+  ulschsim_pusch_t pusch[2] = {{.mcs = Imcs, .nb_rb = nb_rb}, {.mcs = alt_mcs, .nb_rb = alt_nb_rb > 0 ? alt_nb_rb : nb_rb}};
+  AssertFatal(nb_pusch == 1 || input_fd == NULL, "-A and -F cannot be combined\n");
+  const uint32_t tbslbrm = lbrm ? nr_compute_tbslbrm(mcs_table, N_RB_UL, Nl) : 0;
   unsigned int errors_bit_uncoded = 0;
+  unsigned int max_TBS = 0;
 
-  /////////////////////////[adk] preparing UL harq_process parameters/////////////////////////
-  ///////////
-  NR_UL_UE_HARQ_t *harq_process_ul_ue = &UE->ul_harq_processes[harq_pid];
-  DevAssert(harq_process_ul_ue);
+  for (int p = 0; p < nb_pusch; p++) {
+    Imcs = pusch[p].mcs;
+    nb_rb = pusch[p].nb_rb;
+    harq_pid = p;
+    mod_order = nr_get_Qm_ul(Imcs, mcs_table);
+    code_rate = nr_get_code_rate_ul(Imcs, mcs_table);
+    available_bits = nr_get_G(nb_rb, nb_symb_sch, nb_re_dmrs, length_dmrs, 0, mod_order, Nl);
+    TBS = nr_compute_tbs(mod_order, code_rate, nb_rb, nb_symb_sch, nb_re_dmrs * length_dmrs, 0, 0, Nl);
+    printf("\nPUSCH %d: MCS %d, %d RBs, available bits %u TBS %u mod_order %d, TBS_LBRM %u\n",
+           p,
+           Imcs,
+           nb_rb,
+           available_bits,
+           TBS,
+           mod_order,
+           tbslbrm);
 
-  N_PRB_oh   = 0; // higher layer (RRC) parameter xOverhead in PUSCH-ServingCellConfig
-  N_RE_prime = NR_NB_SC_PER_RB*nb_symb_sch - nb_re_dmrs - N_PRB_oh;
+    /////////// setting rel15_ul parameters ///////////
+    rel15_ul->rb_size = nb_rb;
+    rel15_ul->nr_of_symbols = nb_symb_sch;
+    rel15_ul->qam_mod_order = mod_order;
+    rel15_ul->mcs_index = Imcs;
+    rel15_ul->pusch_data.rv_index = rvidx;
+    rel15_ul->ul_dmrs_symb_pos = nb_re_dmrs;
+    rel15_ul->dmrs_config_type = pusch_dmrs_type1;
+    rel15_ul->num_dmrs_cdm_grps_no_data = 1;
+    rel15_ul->nrOfLayers = Nl;
+    rel15_ul->target_code_rate = code_rate;
+    rel15_ul->pusch_data.tb_size = TBS >> 3;
+    rel15_ul->maintenance_parms_v3.ldpcBaseGraph = get_BG(TBS, code_rate);
+    rel15_ul->maintenance_parms_v3.tbSizeLbrmBytes = tbslbrm;
+    int bits = count_bits64_with_mask(rel15_ul->ul_dmrs_symb_pos, rel15_ul->start_symbol_index, rel15_ul->nr_of_symbols);
+    AssertFatal(length_dmrs == bits, "length_dmrs %d bits %d\n", length_dmrs, bits);
+    rel15_ul->pdu_bit_map = PUSCH_PDU_BITMAP_PUSCH_DATA;
+    ///////////////////////////////////////////////////
 
-  ulsch_ue->pusch_pdu.rnti = n_rnti;
-  ulsch_ue->pusch_pdu.mcs_table = mcs_table;
-  ulsch_ue->pusch_pdu.mcs_index = Imcs;
-  ulsch_ue->pusch_pdu.nrOfLayers = Nl;
-  ulsch_ue->pusch_pdu.rb_size = nb_rb;
-  ulsch_ue->pusch_pdu.nr_of_symbols = nb_symb_sch;
-  harq_process_ul_ue->num_of_mod_symbols = N_RE_prime*nb_rb*nb_codewords;
-  ulsch_ue->pusch_pdu.pusch_data.rv_index = rvidx;
-  ulsch_ue->pusch_pdu.pusch_data.tb_size  = TBS>>3;
-  ulsch_ue->pusch_pdu.target_code_rate = code_rate;
-  ulsch_ue->pusch_pdu.qam_mod_order = mod_order;
-  ulsch_ue->pusch_pdu.ldpcBaseGraph = get_BG(TBS, code_rate);
-  unsigned char *test_input = harq_process_ul_ue->payload_AB;
+    /////////////////////////[adk] preparing UL harq_process parameters/////////////////////////
+    ///////////
+    NR_UL_UE_HARQ_t *harq_process_ul_ue = &UE->ul_harq_processes[harq_pid];
+    DevAssert(harq_process_ul_ue);
 
-  ///////////
-  ////////////////////////////////////////////////////////////////////////////////////////////
+    N_PRB_oh = 0; // higher layer (RRC) parameter xOverhead in PUSCH-ServingCellConfig
+    N_RE_prime = NR_NB_SC_PER_RB * nb_symb_sch - nb_re_dmrs - N_PRB_oh;
 
-  for (i = 0; i < TBS / 8; i++)
-    test_input[i] = (unsigned char) rand();
+    ulsch_ue->pusch_pdu.rnti = n_rnti;
+    ulsch_ue->pusch_pdu.mcs_table = mcs_table;
+    ulsch_ue->pusch_pdu.mcs_index = Imcs;
+    ulsch_ue->pusch_pdu.nrOfLayers = Nl;
+    ulsch_ue->pusch_pdu.rb_size = nb_rb;
+    ulsch_ue->pusch_pdu.nr_of_symbols = nb_symb_sch;
+    harq_process_ul_ue->num_of_mod_symbols = N_RE_prime * nb_rb * nb_codewords;
+    ulsch_ue->pusch_pdu.pusch_data.rv_index = rvidx;
+    ulsch_ue->pusch_pdu.pusch_data.tb_size = TBS >> 3;
+    ulsch_ue->pusch_pdu.target_code_rate = code_rate;
+    ulsch_ue->pusch_pdu.qam_mod_order = mod_order;
+    ulsch_ue->pusch_pdu.ldpcBaseGraph = get_BG(TBS, code_rate);
+    ulsch_ue->pusch_pdu.tbslbrm = tbslbrm;
+    ulsch_ue->pusch_pdu.pusch_data.harq_process_id = harq_pid;
+    unsigned char *test_input = harq_process_ul_ue->payload_AB;
+
+    ///////////
+    ////////////////////////////////////////////////////////////////////////////////////////////
+
+    for (i = 0; i < TBS / 8; i++)
+      test_input[i] = (unsigned char)rand();
 
 #ifdef DEBUG_NR_ULSCHSIM
-  for (i = 0; i < TBS / 8; i++) printf("test_input[i]=%hhu \n",test_input[i]);
+    for (i = 0; i < TBS / 8; i++)
+      printf("test_input[i]=%hhu \n", test_input[i]);
 #endif
 
-  /////////////////////////ULSCH coding/////////////////////////
-  ///////////
-  unsigned int G = available_bits;
+    /////////////////////////ULSCH coding/////////////////////////
+    ///////////
+    unsigned int G = available_bits;
 
-  if (input_fd == NULL) {
-    uint8_t ULSCH_ids[] = {0};
-    const nfapi_nr_ue_pusch_pdu_t *p = &ulsch_ue->pusch_pdu;
-    nr_ulsch_pre_encoding(harq_process_ul_ue, p->pusch_data.tb_size, p->nrOfLayers, p->ldpcBaseGraph);
-    nr_ulsch_encoding(UE, ulsch_ue, 0, 0, &G, 1, ULSCH_ids);
+    if (input_fd == NULL) {
+      uint8_t ULSCH_ids[] = {0};
+      const nfapi_nr_ue_pusch_pdu_t *pdu = &ulsch_ue->pusch_pdu;
+      nr_ulsch_pre_encoding(harq_process_ul_ue, pdu->pusch_data.tb_size, pdu->nrOfLayers, pdu->ldpcBaseGraph);
+      nr_ulsch_encoding(UE, ulsch_ue, 0, 0, &G, 1, ULSCH_ids);
+    }
+    pusch[p].G = available_bits;
+    pusch[p].TBS = TBS;
+    pusch[p].pdu = *rel15_ul;
+    pusch[p].ue_harq = harq_process_ul_ue;
+    max_TBS = max(max_TBS, TBS);
   }
-  
+
   printf("\n");
 
   ///////////
   ////////////////////////////////////////////////////////////////////
 
+  // nb_tb transport blocks decoded together: ULSCH 0 to nb_tb - 1, the same PUSCH, each with its own noise. With more than
+  // one, each is decoded again alone (one per decoder call): the outcome (CRC passed or not) and the payload of the
+  // transport blocks that passed must be the same. The code blocks of a failed transport block are not compared: a decoder
+  // may stop decoding them once one has failed, depending on the thread timing.
+  AssertFatal(nb_tb >= 1 && nb_tb <= gNB->max_nb_pusch, "-T %d: 1 to %d transport blocks\n", nb_tb, gNB->max_nb_pusch);
+  int ulsch_ids[nb_tb];
+  for (int k = 0; k < nb_tb; k++) {
+    ulsch_ids[k] = k;
+    gNB->ulsch[k].harq_pid = 0;
+  }
+  const int max_tb_bytes = max_TBS >> 3;
+  uint8_t *b_together = calloc_or_fail(nb_tb, max_tb_bytes);
+  bool ok_together[nb_tb];
+  int n_mismatch = 0, n_mismatch_total = 0;
+  time_stats_t ts_together = {0}, ts_alone = {0};
+  if (nb_tb > 1)
+    cpu_meas_enabled = 1;
+
   for (SNR = snr0; SNR < snr1 && !stop; SNR += snr_step) {
     errors_bit_uncoded = 0;
+    uint64_t n_bits = 0;
     n_errors = 0;
     n_false_positive = 0;
+    n_mismatch = 0;
+    for (int p = 0; p < nb_pusch; p++)
+      pusch[p].n_tb = pusch[p].n_errors = 0;
+    reset_meas(&ts_together);
+    reset_meas(&ts_alone);
+    SNR_lin = pow(10, SNR / 10.0);
+    sigma = 1.0 / sqrt(2 * SNR_lin);
 
     for (trial = 0; trial < n_trials && !stop; trial++) {
-      memset(pusch_vars->ulsch_llrs, 0, (8 * ((3 * 8 * 6144) + 12)) * sizeof(int16_t));
-      harq_process_gNB->harq_to_be_cleared = true;
-
-      for (i = 0; i < available_bits; i++) {
-
-#ifdef DEBUG_CODER
-        if ((i&0xf)==0)
-          printf("\ne %d..%d:    ",i,i+15);
-#endif
-
-        if ((harq_process_ul_ue->f[i >> 3] & (1 << (i & 7))) == 0)
-          modulated_input[i] = 1.0;        ///sqrt(2);  //QPSK
-        else
-          modulated_input[i] = -1.0;        ///sqrt(2);
-  
-#if 1
-        SNR_lin = pow(10, SNR / 10.0);
-        sigma = 1.0 / sqrt(2 * SNR_lin);
-        pusch_vars->ulsch_llrs[i] = (int16_t) quantize(sigma / 4.0 / 4.0,
-                                                modulated_input[i] + sigma * gaussdouble(0.0, 1.0),
-                                                qbits);
-#else
-        pusch_vars->ulsch_llrs[i] = (int16_t) quantize(0.01, modulated_input[i], qbits);
-#endif
-
-        //Uncoded BER
-        if (pusch_vars->ulsch_llrs[i] < 0)
-          channel_output_uncoded[i] = 1;  //QPSK demod
-        else
-          channel_output_uncoded[i] = 0;
-
-        if (channel_output_uncoded[i] != harq_process_ul_ue->f[i])
-          errors_bit_uncoded = errors_bit_uncoded + 1;
-      }
-#ifdef DEBUG_CODER
-      printf("\n");
-      exit(-1);
-#endif
-      nr_ulsch_decoding(gNB, frame_parms, frame, subframe, &UE_id, 1);
-      if (harq_process_gNB->processedSegments == harq_process_gNB->C) {
-        bool crc_valid = check_crc(harq_process_gNB->b, lenWithCrc(1, TBS << 3), crcType(1, TBS << 3));
-        if (!crc_valid) {
-          n_false_positive++;
+      ulschsim_pusch_t *pu = &pusch[trial % nb_pusch];
+      const int tb_bytes = pu->TBS >> 3;
+      for (int k = 0; k < nb_tb; k++) {
+        gNB->ulsch[k].harq_process->ulsch_pdu = pu->pdu;
+        gNB->pusch_vars[k].uci_info.G_ulsch = pu->G;
+        int16_t *llr = gNB->pusch_vars[k].ulsch_llrs;
+        memset(llr, 0, available_bits * sizeof(int16_t));
+        gNB->ulsch[k].harq_process->harq_to_be_cleared = true;
+        for (i = 0; i < pu->G; i++) {
+          const int bit = (pu->ue_harq->f[i >> 3] >> (i & 7)) & 1;
+          llr[i] = quantize(sigma / 4.0 / 4.0, (bit ? -1.0 : 1.0) + sigma * gaussdouble(0.0, 1.0), qbits); // BPSK
+          if ((llr[i] < 0) != bit)
+            errors_bit_uncoded++;
         }
-      } else {
-        n_errors++;
+        n_bits += pu->G;
+      }
+
+      start_meas(&ts_together);
+      nr_ulsch_decoding(gNB, frame_parms, frame, subframe, ulsch_ids, nb_tb);
+      stop_meas(&ts_together);
+      for (int k = 0; k < nb_tb; k++) {
+        NR_UL_gNB_HARQ_t *harq = gNB->ulsch[k].harq_process;
+        ok_together[k] = harq->processedSegments == harq->C;
+        pu->n_tb++;
+        if (ok_together[k]) {
+          if (!check_crc(harq->b, lenWithCrc(1, pu->TBS), crcType(1, pu->TBS)))
+            n_false_positive++;
+        } else {
+          n_errors++;
+          pu->n_errors++;
+        }
+        memcpy(b_together + k * max_tb_bytes, harq->b, tb_bytes);
+      }
+
+      for (int k = 0; nb_tb > 1 && k < nb_tb; k++) {
+        NR_UL_gNB_HARQ_t *harq = gNB->ulsch[k].harq_process;
+        harq->harq_to_be_cleared = true;
+        start_meas(&ts_alone);
+        nr_ulsch_decoding(gNB, frame_parms, frame, subframe, &ulsch_ids[k], 1);
+        stop_meas(&ts_alone);
+        const bool ok = harq->processedSegments == harq->C;
+        if (ok != ok_together[k] || (ok && memcmp(harq->b, b_together + k * max_tb_bytes, tb_bytes)))
+          n_mismatch++;
       }
     }
 
+    const int n_tb = n_trials * nb_tb;
     printf("*****************************************\n");
-    printf("SNR %f, uncoded BER %f, BLER %f (false positive %f)\n", SNR,
-           (float) errors_bit_uncoded / (float) available_bits / (float) n_trials,
-           (float) n_errors / (float) n_trials,
-           (float) n_false_positive / (float) n_trials);
+    printf("SNR %f, uncoded BER %f, BLER %f (false positive %f)\n",
+           SNR,
+           (float)errors_bit_uncoded / (float)n_bits,
+           (float)n_errors / (float)n_tb,
+           (float)n_false_positive / (float)n_tb);
+    for (int p = 0; nb_pusch > 1 && p < nb_pusch; p++)
+      printf("PUSCH %d (MCS %d, %d RBs, TBS %u): BLER %f (%d/%d)\n",
+             p,
+             pusch[p].mcs,
+             pusch[p].nb_rb,
+             pusch[p].TBS,
+             (float)pusch[p].n_errors / (float)pusch[p].n_tb,
+             pusch[p].n_errors,
+             pusch[p].n_tb);
+    if (nb_tb > 1) {
+      const double us_together = get_time_meas_us(&ts_together); // per call of nb_tb transport blocks
+      const double us_alone = get_time_meas_us(&ts_alone) * nb_tb; // nb_tb calls of one transport block
+      printf(
+          "%d TBs per decoder call, %d threads: %.1f us per call (%.0f TB/s); "
+          "one TB per call: %.1f us (%.0f TB/s); speedup %.2f\n",
+          nb_tb,
+          n_threads,
+          us_together,
+          nb_tb * 1e6 / us_together,
+          us_alone,
+          nb_tb * 1e6 / us_alone,
+          us_alone / us_together);
+      printf("%d of %d TBs decoded differently in one call and one per call\n", n_mismatch, n_tb);
+    }
     printf("*****************************************\n");
     printf("\n");
+    n_mismatch_total += n_mismatch;
 
     if (n_errors == 0) {
       printf("PUSCH test OK\n");
@@ -498,6 +612,9 @@ int main(int argc, char **argv)
     }
     printf("\n");
   }
+  free(b_together);
+
+  abortTpool(&nrUE_params.Tpool);
 
   free_nr_ue_ul_harq(UE->ul_harq_processes, NR_MAX_HARQ_PROCESSES, UE->frame_parms.N_RB_UL, UE->frame_parms.nb_antennas_tx);
 
@@ -522,5 +639,7 @@ int main(int argc, char **argv)
   loader_reset();
   logTerm();
 
-  return (n_errors);
+  // 1, not the error count: exit statuses wrap around at 256, and the physim runner (RunTimedTest.cmake) takes any status
+  // containing a 0 digit for success
+  return n_mismatch_total > 0 || n_errors > 0 ? 1 : 0;
 }

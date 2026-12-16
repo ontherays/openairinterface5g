@@ -121,12 +121,16 @@ add_physim_test(physim.5g.nr_dlsim.mcs.mimo.test6 "4x4 MIMO, 1 Layer" nr_dlsim -
 add_physim_test(physim.5g.nr_dlsim.mcs.mimo.test7 "4x4 MIMO, 2 Layers" nr_dlsim -P -n30 -s20 -U 3 0 0 2 -gA -x2 -y4 -z4)
 add_physim_test(physim.5g.nr_dlsim.mcs.mimo.test8 "4x4 MIMO, 2 Layers 256 QAM" nr_dlsim -P -n30 -s25 -e22 -q1 -U 3 0 0 2 -gA -x2 -y4 -z4)
 add_physim_test(physim.5g.nr_dlsim.mcs.mimo.test9 "4x4 MIMO, 4 Layers" nr_dlsim -P -n30 -s20 -U 3 0 0 2 -x4 -y4 -z4)
-add_physim_test(physim.5g.nr_dlsim.dmrs.ptrs.test1 "3 PTRS, 8 Interpolated Symbols" nr_dlsim -P -n300 -s5 -T 2 2 2)
-add_physim_test(physim.5g.nr_dlsim.dmrs.ptrs.test2 "6 PTRS, 5 Interpolated Symbols" nr_dlsim -P -n300 -s5 -T 2 1 2)
-add_physim_test(physim.5g.nr_dlsim.dmrs.ptrs.test3 "11 PTRS, 0 Interpolated Symbols" nr_dlsim -P -n300 -s5 -T 2 0 4)
-add_physim_test(physim.5g.nr_dlsim.dmrs.ptrs.test4 "Mapping type A, 2 DMRS Symbols" nr_dlsim -P -n300 -s5 -S7 -U 2 0 1)
-add_physim_test(physim.5g.nr_dlsim.dmrs.ptrs.test5 "Mapping type A, 3 DMRS Symbols" nr_dlsim -P -n300 -s5 -S7 -U 2 0 2)
-add_physim_test(physim.5g.nr_dlsim.dmrs.ptrs.test6 "Mapping type B, 4 DMRS Symbols" nr_dlsim -P -n300 -s5 -S7 -U 2 1 3)
+add_physim_test(physim.5g.nr_dlsim.mcs.mimo.test10 "4x4 MIMO, 3 Layers" nr_dlsim -P -n30 -s20 -U 3 0 0 2 -x3 -y4 -z4)
+add_physim_test(physim.5g.nr_dlsim.mcs.mimo.test11 "2x2 MIMO, 2 Layers 64 QAM, ML receiver" nr_dlsim -P -n100 -e27 -s30 -x2 -y2 -z2 -E ml)
+add_physim_test(physim.5g.nr_dlsim.mcs.mimo.test12 "4x4 MIMO, 2 Layers 256 QAM, L-best receiver" nr_dlsim -P -n30 -s25 -e22 -q1 -U 3 0 0 2 -gA -x2 -y4 -z4 -E lbest)
+add_physim_test(physim.5g.nr_dlsim.dmrs.ptrs.csirs.test1 "3 PTRS, 8 Interpolated Symbols" nr_dlsim -P -n300 -s5 -T 2 2 2)
+add_physim_test(physim.5g.nr_dlsim.dmrs.ptrs.csirs.test2 "6 PTRS, 5 Interpolated Symbols" nr_dlsim -P -n300 -s5 -T 2 1 2)
+add_physim_test(physim.5g.nr_dlsim.dmrs.ptrs.csirs.test3 "11 PTRS, 0 Interpolated Symbols" nr_dlsim -P -n300 -s5 -T 2 0 4)
+add_physim_test(physim.5g.nr_dlsim.dmrs.ptrs.csirs.test4 "Mapping type A, 2 DMRS Symbols" nr_dlsim -P -n300 -s5 -S7 -U 2 0 1)
+add_physim_test(physim.5g.nr_dlsim.dmrs.ptrs.csirs.test5 "Mapping type A, 3 DMRS Symbols" nr_dlsim -P -n300 -s5 -S7 -U 2 0 2)
+add_physim_test(physim.5g.nr_dlsim.dmrs.ptrs.csirs.test6 "Mapping type B, 4 DMRS Symbols" nr_dlsim -P -n300 -s5 -S7 -U 2 1 3)
+add_physim_test(physim.5g.nr_dlsim.dmrs.ptrs.csirs.test7 "106 PRB with CSI-RS to RM at symbol 4" nr_dlsim -P -n300 -R106 -b106 -s10 -c4)
 
 ####################################################################################
 ######                           nr_dlschsim unit test                        ######
@@ -155,6 +159,10 @@ add_physim_test(physim.5g.nr_ulschsim.test1 "106 PRBs" nr_ulschsim -R 106 -m9 -s
 add_physim_test(physim.5g.nr_ulschsim.test2 "217 PRBs" nr_ulschsim -R 217 -m15 -s15 -n300)
 add_physim_test(physim.5g.nr_ulschsim.test3 "273 PRBs" nr_ulschsim -R 273 -m19 -s20 -n300)
 add_physim_test(physim.5g.nr_ulschsim.test4 "106 PRBs 4-layer MIMO" nr_ulschsim -R 106 -m9 -s13 -n300 -y4 -z4 -W4)
+# 4 TBs per decoder call, 4 threads, through the BLER waterfall: same results as one TB per call
+add_physim_test(physim.5g.nr_ulschsim.test5 "106 PRBs, 4 TBs per decoder call" nr_ulschsim -R 106 -m9 -s2 -S3.5 -n100 -T4 -C4)
+# limited buffer rate matching, MCS 4 (6 code blocks) and MCS 22 (34 code blocks, Ncb < N) alternating
+add_physim_test(physim.5g.nr_ulschsim.test6 "273 PRBs, 2 layers, LBRM, 6 and 34 code blocks alternating" nr_ulschsim -R 273 -r 273 -W2 -y2 -z2 -L -m4 -A22 -s6 -S6.1 -n20)
 
 ####################################################################################
 ######                           nr_pucchsim unit test                        ######
@@ -244,6 +252,10 @@ add_physim_test(physim.5g.nr_ulsim.mimo.test2 "MCS 9 106 PRBs MIMO 2 layers" nr_
 add_physim_test(physim.5g.nr_ulsim.mimo.test3 "MCS 10 106 PRBs MIMO 2 layers" nr_ulsim -P -n300 -m10 -r106 -s12 -W2 -y2 -z2)
 add_physim_test(physim.5g.nr_ulsim.mimo.test4 "MCS 19 106 PRBs MIMO 2 layers" nr_ulsim -P -n300 -m19 -r106 -s22 -W2 -y2 -z2)
 add_physim_test(physim.5g.nr_ulsim.mimo.test5 "MCS 9 106 PRBs MIMO 4 layers" nr_ulsim -P -n300 -m9 -r106 -s10 -W4 -y4 -z4)
+add_physim_test(physim.5g.nr_ulsim.mimo.test6 "MCS 19 106 PRBs MIMO 2 layers, ML receiver" nr_ulsim -P -n300 -m19 -r106 -s22 -W2 -y2 -z2 -D ml)
+add_physim_test(physim.5g.nr_ulsim.mimo.test7 "MCS 19 106 PRBs MIMO 2 layers, MMSE receiver" nr_ulsim -P -n300 -m19 -r106 -s22 -W2 -y2 -z2 -D mmse)
+add_physim_test(physim.5g.nr_ulsim.mimo.test8 "MCS 19 106 PRBs MIMO 2 layers, MMSE receiver, 8 RX" nr_ulsim -P -n300 -m19 -r106 -s13 -W2 -y2 -z8 -D mmse)
+add_physim_test(physim.5g.nr_ulsim.mimo.test9 "MCS 27 106 PRBs MIMO 2 layers 4 RX TDL-A, L-best receiver, input 12 dB hotter" nr_ulsim -P -n300 -m27 -R106 -r106 -U 1,1,1,2 -W2 -y2 -z4 -gA -s30 -K 12 -D lbest)
 add_physim_test(physim.5g.nr_ulsim.uci-pusch.test1 "MCS 9 106 PRBs 1 HARQ BIT" nr_ulsim -P -n300 -m9 -r106 -s10 -o 1,0,0)
 add_physim_test(physim.5g.nr_ulsim.uci-pusch.test2 "MCS 16 51 PRBs 3 HARQ BITS" nr_ulsim -P -n300 -m16 -r51 -s15 -o 3,0,0)
 add_physim_test(physim.5g.nr_ulsim.uci-pusch.test3 "MCS 27 106 PRBs 7 CSI BITS" nr_ulsim -P -n300 -m27 -r106 -s25 -o 0,7,0)
@@ -517,10 +529,10 @@ add_physim_test(cuda.5g.physims.nr_dlsim.test8 "SNR = 30, MCS = 25, 273 PRBs, 2 
 add_physim_test(cuda.5g.physims.nr_dlsim.test9 "SNR = 30, MCS = 25, 273 PRBs, 2 layers, 4 antennas, TDL-B channel, GPU channel simulation"  nr_dlsim -n500 -s30 -S30.2 -e25 -b273 -R273 -X 8,9,10,11,12 -P -g B -t 94 -f cuda -x2 -z4 -y4)
 
 add_physim_test(cuda.5g.physims.nr_ulsim.test1 "SNR = 30, MCS = 25, 106 PRBs, 1 layer, TDL-A channel, GPU channel simulation"              nr_ulsim -n500 -s30 -S30 -m25 -r106 -R106 -C10 -P -g A -t 84 -f cuda)
-add_physim_test(cuda.5g.physims.nr_ulsim.test2 "SNR = 30, MCS = 25, 106 PRBs, 2 layers, TDL-A channel, GPU channel simulation"             nr_ulsim -n500 -s30 -S30 -m25 -r106 -R106 -C10 -P -g A -t 90 -f cuda -W2 -z2 -y2)
-add_physim_test(cuda.5g.physims.nr_ulsim.test3 "SNR = 30, MCS = 25, 273 PRBs, 2 layers, TDL-A channel, GPU channel simulation"             nr_ulsim -n500 -s30 -S30 -m25 -r273 -R273 -C10 -P -g A -t 83 -f cuda -W2 -z2 -y2)
-add_physim_test(cuda.5g.physims.nr_ulsim.test4 "SNR = 30, MCS = 25, 106 PRBs, 2 layers, TDL-B channel, GPU channel simulation"             nr_ulsim -n500 -s30 -S30 -m25 -r106 -R106 -C10 -P -g B -t 78 -f cuda -W2 -z2 -y2)
-add_physim_test(cuda.5g.physims.nr_ulsim.test5 "SNR = 30, MCS = 25, 273 PRBs, 2 layers, TDL-B channel, GPU channel simulation"             nr_ulsim -n500 -s30 -S30 -m25 -r273 -R273 -C10 -P -g B -t 63 -f cuda -W2 -z2 -y2)
+add_physim_test(cuda.5g.physims.nr_ulsim.test2 "SNR = 30, MCS = 25, 106 PRBs, 2 layers, TDL-A channel, GPU channel simulation"             nr_ulsim -n500 -s30 -S30 -m25 -r106 -R106 -C10 -P -g A -t 90 -f cuda -W2 -z2 -y2 -D ml)
+add_physim_test(cuda.5g.physims.nr_ulsim.test3 "SNR = 30, MCS = 25, 273 PRBs, 2 layers, TDL-A channel, GPU channel simulation"             nr_ulsim -n500 -s30 -S30 -m25 -r273 -R273 -C10 -P -g A -t 83 -f cuda -W2 -z2 -y2 -D ml)
+add_physim_test(cuda.5g.physims.nr_ulsim.test4 "SNR = 30, MCS = 25, 106 PRBs, 2 layers, TDL-B channel, GPU channel simulation"             nr_ulsim -n500 -s30 -S30 -m25 -r106 -R106 -C10 -P -g B -t 78 -f cuda -W2 -z2 -y2 -D ml)
+add_physim_test(cuda.5g.physims.nr_ulsim.test5 "SNR = 30, MCS = 25, 273 PRBs, 2 layers, TDL-B channel, GPU channel simulation"             nr_ulsim -n500 -s30 -S30 -m25 -r273 -R273 -C10 -P -g B -t 63 -f cuda -W2 -z2 -y2 -D ml)
 
 endif()
 
@@ -547,7 +559,7 @@ if(ENABLE_PHYSIM_TESTS)
     physim.5g.nr_dlsim.offset.test1
     physim.5g.nr_dlsim.mcs.mimo.test1
     physim.5g.nr_dlsim.mcs.mimo.test6
-    physim.5g.nr_dlsim.dmrs.ptrs.test1
+    physim.5g.nr_dlsim.dmrs.ptrs.csirs.test1
     physim.5g.nr_dlschsim.test1
     physim.5g.nr_dlschsim.test2
     physim.5g.nr_dlschsim.test3

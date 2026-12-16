@@ -164,7 +164,14 @@ void handle_ulsync_loss(NR_UE_MAC_INST_t *mac)
 
 void update_mac_dl_timers(NR_UE_MAC_INST_t *mac)
 {
-  bool ra_window_expired = nr_timer_tick(&mac->ra.response_window_timer);
+  NR_timer_t *rw = &mac->ra.response_window_timer;
+  /* Suspended on the RA-RNTI DCI until its PDSCH is processed; resume if that PDSCH never reaches MAC
+     (dropped by a late decode), else RA would wait forever. */
+  if (rw->active && rw->suspended && rw->counter >= rw->target + mac->frame_structure.numb_slots_frame) {
+    LOG_W(NR_MAC, "[UE %d] RAR PDSCH not received, resuming the RA response window\n", mac->ue_id);
+    nr_timer_suspension(rw, false);
+  }
+  bool ra_window_expired = nr_timer_tick(rw);
   if (ra_window_expired) // consider the Random Access Response reception not successful
     nr_rar_not_successful(mac);
   bool alignment_timer_expired = nr_timer_tick(&mac->time_alignment_timer);
@@ -903,15 +910,17 @@ nfapi_nr_ue_csi_payload_t nr_ue_aperiodic_csi_reporting(NR_UE_MAC_INST_t *mac, d
       NR_CSI_ReportConfigId_t id = reportconfig->reportConfigId;
       NR_CSI_MeasConfig_t *csi_measconfig = mac->sc_info.csi_MeasConfig;
       int found = -1;
-      for (int c = 0; c < csi_measconfig->csi_ReportConfigToAddModList->list.count; c++) {
-        NR_CSI_ReportConfig_t *report_config = csi_measconfig->csi_ReportConfigToAddModList->list.array[c];
-        if (report_config->reportConfigId == id) {
-          struct NR_CSI_ReportConfig__reportConfigType__aperiodic__reportSlotOffsetList *offset_list = &report_config->reportConfigType.choice.aperiodic->reportSlotOffsetList;
-          AssertFatal(tda < offset_list->list.count, "TDA index from DCI %d exceeds slot offset list %d\n", tda, offset_list->list.count);
-          if (*k2 < *offset_list->list.array[tda])
-            *k2 = *offset_list->list.array[tda];
-          found = c;
-          break;
+      if (csi_measconfig && csi_measconfig->csi_ReportConfigToAddModList) {
+        for (int c = 0; c < csi_measconfig->csi_ReportConfigToAddModList->list.count; c++) {
+          NR_CSI_ReportConfig_t *report_config = csi_measconfig->csi_ReportConfigToAddModList->list.array[c];
+          if (report_config->reportConfigId == id) {
+            struct NR_CSI_ReportConfig__reportConfigType__aperiodic__reportSlotOffsetList *offset_list = &report_config->reportConfigType.choice.aperiodic->reportSlotOffsetList;
+            AssertFatal(tda < offset_list->list.count, "TDA index from DCI %d exceeds slot offset list %d\n", tda, offset_list->list.count);
+            if (*k2 < *offset_list->list.array[tda])
+              *k2 = *offset_list->list.array[tda];
+            found = c;
+            break;
+          }
         }
       }
       AssertFatal(found >= 0, "Couldn't find csi-ReportConfig with ID %ld\n", id);
@@ -1191,6 +1200,8 @@ static NR_CSI_ResourceConfigId_t find_CSI_resourceconfig(NR_CSI_MeasConfig_t *cs
 static uint8_t set_csirs_measurement_bitmap(NR_CSI_MeasConfig_t *csi_measconfig, NR_CSI_ResourceConfigId_t csi_res_id)
 {
   uint8_t meas_bitmap = 0;
+  if (!csi_measconfig || !csi_measconfig->csi_ReportConfigToAddModList)
+    return meas_bitmap;
   if (csi_res_id > NR_maxNrofCSI_ResourceConfigurations)
     return meas_bitmap; // CSI-RS for tracking
   for(int i = 0; i < csi_measconfig->csi_ReportConfigToAddModList->list.count; i++) {
@@ -1200,28 +1211,114 @@ static uint8_t set_csirs_measurement_bitmap(NR_CSI_MeasConfig_t *csi_measconfig,
     // bit 0 RSRP bit 1 RI bit 2 LI bit 3 PMI bit 4 CQI bit 5 i1
     switch (report_config->reportQuantity.present) {
       case NR_CSI_ReportConfig__reportQuantity_PR_cri_RI_PMI_CQI:
-        meas_bitmap += (1 << 1) + (1 << 3) + (1 << 4);
+        meas_bitmap |= (1 << 1) | (1 << 3) | (1 << 4);
         break;
       case NR_CSI_ReportConfig__reportQuantity_PR_cri_RI_i1:
-        meas_bitmap += (1 << 1) + (1 << 5);
+        meas_bitmap |= (1 << 1) | (1 << 5);
         break;
       case NR_CSI_ReportConfig__reportQuantity_PR_cri_RI_i1_CQI:
-        meas_bitmap += (1 << 1) + (1 << 4) + (1 << 5);
+        meas_bitmap |= (1 << 1) | (1 << 4) | (1 << 5);
         break;
       case NR_CSI_ReportConfig__reportQuantity_PR_cri_RI_CQI:
-        meas_bitmap += (1 << 1) + (1 << 4);
+        meas_bitmap |= (1 << 1) | (1 << 4);
         break;
       case NR_CSI_ReportConfig__reportQuantity_PR_cri_RSRP:
-        meas_bitmap += 1;
+        meas_bitmap |= 1;
         break;
       case NR_CSI_ReportConfig__reportQuantity_PR_cri_RI_LI_PMI_CQI:
-        meas_bitmap += (1 << 1) + (1 << 2) + (1 << 3) + (1 << 4);
+        meas_bitmap |= (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4);
         break;
       default:
         AssertFatal(false, "Unexpected measurement report type %d\n", report_config->reportQuantity.present);
     }
   }
   return meas_bitmap;
+}
+
+static void configure_csirs_pdu(fapi_nr_dl_config_csirs_pdu_rel15_t *csirs_config_pdu,
+                                NR_CSI_MeasConfig_t *csi_measconfig,
+                                NR_CSI_ResourceConfigId_t csi_res_id,
+                                NR_UE_DL_BWP_t *current_DL_BWP,
+                                bool last_res,
+                                long scramblingID,
+                                long powerControlOffset,
+                                long *powerControlOffsetSS,
+                                NR_CSI_RS_ResourceMapping_t *resourceMapping)
+{
+  csirs_config_pdu->measurement_bitmap = set_csirs_measurement_bitmap(csi_measconfig, csi_res_id);
+  csirs_config_pdu->subcarrier_spacing = current_DL_BWP->scs;
+  csirs_config_pdu->cyclic_prefix = current_DL_BWP->cyclicprefix ? *current_DL_BWP->cyclicprefix : 0;
+  if (csi_res_id > NR_maxNrofCSI_ResourceConfigurations) {
+    /* According to 38.214 5.1.6.1.1, the number of resources indicate if one
+     * or two consequtive slots for TRS is used. We indicate to phy the last slot. */
+    csirs_config_pdu->last_trs_slot = last_res;
+    csirs_config_pdu->csi_type = 0; // TRS
+  } else
+    csirs_config_pdu->csi_type = 1; // NZP-CSI-RS
+
+  csirs_config_pdu->scramb_id = scramblingID;
+  csirs_config_pdu->power_control_offset = powerControlOffset + 8;
+  if (powerControlOffsetSS)
+    csirs_config_pdu->power_control_offset_ss = *powerControlOffsetSS;
+  else
+    csirs_config_pdu->power_control_offset_ss = 1; // 0 dB
+  configure_csi_resource_mapping(csirs_config_pdu, resourceMapping, current_DL_BWP->BWPSize, current_DL_BWP->BWPStart);
+}
+
+static bool report_has_pmi(NR_CSI_ReportConfig__reportQuantity_PR quantity)
+{
+  return quantity == NR_CSI_ReportConfig__reportQuantity_PR_cri_RI_PMI_CQI
+         || quantity == NR_CSI_ReportConfig__reportQuantity_PR_cri_RI_LI_PMI_CQI;
+}
+
+static bool report_has_ri(NR_CSI_ReportConfig__reportQuantity_PR quantity)
+{
+  return report_has_pmi(quantity) || quantity == NR_CSI_ReportConfig__reportQuantity_PR_cri_RI_CQI;
+}
+
+// Codebook and rank restrictions of the CSI reports measuring RI and PMI on this CSI-RS resource configuration;
+// a report with PMI takes precedence over one with RI only
+static void set_csirs_codebook(const NR_UE_MAC_INST_t *mac,
+                               const NR_CSI_MeasConfig_t *csi_measconfig,
+                               NR_CSI_ResourceConfigId_t csi_res_id,
+                               fapi_nr_dl_config_csirs_pdu_rel15_t *csirs_config_pdu)
+{
+  csirs_config_pdu->codebook_n1 = 0;
+  csirs_config_pdu->codebook_n2 = 0;
+  csirs_config_pdu->ri_restriction = 0xff;
+  memset(csirs_config_pdu->codebook_subset, 0, sizeof(csirs_config_pdu->codebook_subset));
+  if (!(csirs_config_pdu->measurement_bitmap & ((1 << 1) | (1 << 3))))
+    return;
+  bool ri_only_seen = false;
+  for (int i = 0; i < csi_measconfig->csi_ReportConfigToAddModList->list.count; i++) {
+    const NR_CSI_ReportConfig_t *report_config = csi_measconfig->csi_ReportConfigToAddModList->list.array[i];
+    const NR_CSI_ReportConfig__reportQuantity_PR quantity = report_config->reportQuantity.present;
+    if (report_config->resourcesForChannelMeasurement != csi_res_id || !report_has_ri(quantity))
+      continue;
+    const nr_csi_report_t *csi_report = NULL;
+    for (int j = 0; j < MAX_CSI_REPORTCONFIG; j++) {
+      if (mac->csi_report_template[j].reportConfigId == report_config->reportConfigId) {
+        csi_report = &mac->csi_report_template[j];
+        break;
+      }
+    }
+    if (!csi_report)
+      continue;
+    if (!report_has_pmi(quantity)) {
+      if (!ri_only_seen)
+        csirs_config_pdu->ri_restriction = csi_report->csi_meas_bitlen.ri_restriction;
+      ri_only_seen = true;
+      continue;
+    }
+    csirs_config_pdu->ri_restriction = csi_report->csi_meas_bitlen.ri_restriction;
+    // the UE PHY searches codebookMode 1 only
+    if (csi_report->codebook_mode == 1) {
+      csirs_config_pdu->codebook_n1 = csi_report->N1;
+      csirs_config_pdu->codebook_n2 = csi_report->N2;
+      memcpy(csirs_config_pdu->codebook_subset, csi_report->codebook_subset, sizeof(csirs_config_pdu->codebook_subset));
+    }
+    return;
+  }
 }
 
 static void nr_schedule_csirs_reception(NR_UE_MAC_INST_t *mac, int frame, int slot)
@@ -1238,10 +1335,6 @@ static void nr_schedule_csirs_reception(NR_UE_MAC_INST_t *mac, int frame, int sl
   NR_UE_DL_BWP_t *current_DL_BWP = mac->current_DL_BWP;
   NR_BWP_Id_t dl_bwp_id = current_DL_BWP->bwp_id;
 
-  int mu = current_DL_BWP->scs;
-  uint16_t bwp_size = current_DL_BWP->BWPSize;
-  uint16_t bwp_start = current_DL_BWP->BWPStart;
-
   for (int id = 0; id < csi_measconfig->nzp_CSI_RS_ResourceToAddModList->list.count; id++) {
     NR_NZP_CSI_RS_Resource_t *nzpcsi = csi_measconfig->nzp_CSI_RS_ResourceToAddModList->list.array[id];
     int period = 0, offset = 0;
@@ -1256,27 +1349,16 @@ static void nr_schedule_csirs_reception(NR_UE_MAC_INST_t *mac, int frame, int sl
       continue;
     LOG_D(MAC,"Scheduling reception of CSI-RS in frame %d slot %d\n", frame, slot);
     fapi_nr_dl_config_csirs_pdu_rel15_t *csirs_config_pdu = &dl_config->dl_config_list[dl_config->number_pdus].csirs_config_pdu.csirs_config_rel15;
-    csirs_config_pdu->measurement_bitmap = set_csirs_measurement_bitmap(csi_measconfig, csi_res_id);
-    csirs_config_pdu->subcarrier_spacing = mu;
-    csirs_config_pdu->cyclic_prefix = current_DL_BWP->cyclicprefix ? *current_DL_BWP->cyclicprefix : 0;
-
-    if (csi_res_id > NR_maxNrofCSI_ResourceConfigurations) {
-      /* According to 38.214 5.1.6.1.1, the number of resources indicate if one
-       * or two consequtive slots for TRS is used. We indicate to phy the last slot. */
-      csirs_config_pdu->last_trs_slot = is_last_res;
-      csirs_config_pdu->csi_type = 0; // TRS
-    } else
-      csirs_config_pdu->csi_type = 1; // NZP-CSI-RS
-
-    csirs_config_pdu->scramb_id = nzpcsi->scramblingID;
-    csirs_config_pdu->power_control_offset = nzpcsi->powerControlOffset + 8;
-    if (nzpcsi->powerControlOffsetSS)
-      csirs_config_pdu->power_control_offset_ss = *nzpcsi->powerControlOffsetSS;
-    else
-      csirs_config_pdu->power_control_offset_ss = 1; // 0 dB
-
-    configure_csi_resource_mapping(csirs_config_pdu, &nzpcsi->resourceMapping, bwp_size, bwp_start);
-
+    configure_csirs_pdu(csirs_config_pdu,
+                        csi_measconfig,
+                        csi_res_id,
+                        current_DL_BWP,
+                        is_last_res,
+                        nzpcsi->scramblingID,
+                        nzpcsi->powerControlOffset,
+                        nzpcsi->powerControlOffsetSS,
+                        &nzpcsi->resourceMapping);
+    set_csirs_codebook(mac, csi_measconfig, csi_res_id, csirs_config_pdu);
     dl_config->dl_config_list[dl_config->number_pdus].pdu_type = FAPI_NR_DL_CONFIG_TYPE_CSI_RS;
     dl_config->number_pdus += 1;
   }
@@ -1420,11 +1502,13 @@ static void nr_update_sr(NR_UE_MAC_INST_t *mac, bool BSRsent)
   for (int idx = 0; idx < mac->lc_ordered_list.count && lc_info == NULL; idx++) {
     nr_lcordered_info_t *lc_info_loop = mac->lc_ordered_list.array[idx];
     NR_LC_SCHEDULING_INFO *lc_sched_info = get_scheduling_info_from_lcid(mac, lc_info_loop->lcid);
-    if (lc_sched_info->LCID_buffer_remain)
+    if (lc_sched_info->LCID_buffer_remain > 0)
       lc_info = lc_info_loop;
   }
 
   if (lc_info == NULL) { // all queues are empty
+    // nothing left to report: a pending regular BSR is cancelled together with the SRs
+    sched_info->BSR_reporting_active &= ~NR_BSR_TRIGGER_REGULAR;
     for (int i = 0; i < NR_MAX_SR_ID; i++) {
       nr_sr_info_t *sr = &sched_info->sr_info[i];
       if (sr->active_SR_ID) {
@@ -1439,6 +1523,10 @@ static void nr_update_sr(NR_UE_MAC_INST_t *mac, bool BSRsent)
 
   // if a Regular BSR has been triggered and logicalChannelSR-DelayTimer is not running
   if (BSRsent || nr_timer_is_active(&sched_info->sr_DelayTimer))
+    return;
+
+  // an SR is only triggered while a Regular BSR is pending (TS 38.321 5.4.4)
+  if (!(sched_info->BSR_reporting_active & NR_BSR_TRIGGER_REGULAR))
     return;
 
   // if there is no UL-SCH resource available for a new transmission (ie we are at this point)
@@ -1491,41 +1579,41 @@ static void nr_update_rlc_buffers_status(NR_UE_MAC_INST_t *mac, frame_t frameP, 
 
   mac_rlc_status_resp_t ret[NR_MAX_NUM_LCID] = {0};
   nr_mac_rlc_status_ind(mac->ue_id, frameP, n, ch, ret);
+
+  // TS 38.321 5.4.5: a regular BSR is triggered when UL data becomes available for an LC
+  // belonging to an LCG, and either it has strictly higher priority than every LC (in an LCG)
+  // that already had data, or no LC (in an LCG) had data.
+  // Both are evaluated on the old LCID_buffer_remain, before it is overwritten below.
+  long best_prio_with_data = LONG_MAX; // lowest value = highest priority
+  for (int i = 0; i < n; ++i) {
+    NR_LC_SCHEDULING_INFO *s = get_scheduling_info_from_lcid(mac, ch[i]);
+    if (s->LCGID == NR_INVALID_LCGID || s->LCID_buffer_remain <= 0)
+      continue;
+    long prio = get_lc_info_from_lcid(mac, ch[i])->priority;
+    if (prio < best_prio_with_data)
+      best_prio_with_data = prio;
+  }
+  bool triggered = false;
   for (int i = 0; i < n; ++i) {
     const logical_chan_id_t lcid = ch[i];
     const rlc_buffer_occupancy_t b = ret[i].bytes_in_buffer;
     NR_LC_SCHEDULING_INFO *lc_sched_info = get_scheduling_info_from_lcid(mac, lcid);
     if (b > 0)
       LOG_D(NR_MAC, "[UE %d] LCID %d has %d bytes to transmit at sfn %d.%d\n", mac->ue_id, lcid, b, frameP, slotP);
+    // ch[] is in priority order, so the first trigger is for the highest priority LC
+    if (!triggered && b > 0 && lc_sched_info->LCID_buffer_remain <= 0 && lc_sched_info->LCGID != NR_INVALID_LCGID) {
+      nr_lcordered_info_t *lc_info = get_lc_info_from_lcid(mac, lcid);
+      if (lc_info->priority < best_prio_with_data) {
+        trigger_regular_bsr(mac, lcid, lc_info->sr_DelayTimerApplied);
+        triggered = true;
+      }
+    }
     lc_sched_info->LCID_buffer_remain = b;
   }
 }
 
-/*TS 38.321
-A BSR shall be triggered if any of the following events occur:
-- UL data, for a logical channel which belongs to an LCG, becomes available to the MAC entity; and either
-   => here we don't implement exactly the same, there is no direct relation with new data came in the UE since last BSR
-
-- this UL data belongs to a logical channel with higher priority than the priority of any logical channel
-  containing available UL data which belong to any LCG; or
-  => same, we don't know the last BSR content
-
-- none of the logical channels which belong to an LCG contains any available UL data.
-  in which case the BSR is referred below to as 'Regular BSR';
-
-- UL resources are allocated and number of padding bits is equal to or larger than the size of the Buffer Status
-Report MAC CE plus its subheader, in which case the BSR is referred below to as 'Padding BSR';
-
-- retxBSR-Timer expires, and at least one of the logical channels which belong to an LCG contains UL data, in
-which case the BSR is referred below to as 'Regular BSR';
-
-- periodicBSR-Timer expires, in which case the BSR is referred below to as 'Periodic BSR'.
-
-*/
-
 static void nr_update_bsr(NR_UE_MAC_INST_t *mac, uint32_t *LCG_bytes)
 {
-  bool bsr_regular_triggered = mac->scheduling_info.BSR_reporting_active & NR_BSR_TRIGGER_REGULAR;
   for (int i = 0; i < mac->lc_ordered_list.count; i++) {
     nr_lcordered_info_t *lc_info = mac->lc_ordered_list.array[i];
     if (lc_info->rb_suspended)
@@ -1533,16 +1621,9 @@ static void nr_update_bsr(NR_UE_MAC_INST_t *mac, uint32_t *LCG_bytes)
     int lcid = lc_info->lcid;
     NR_LC_SCHEDULING_INFO *lc_sched_info = get_scheduling_info_from_lcid(mac, lcid);
     int lcgid = lc_sched_info->LCGID;
-    // check if UL data for a logical channel which belongs to a LCG becomes available for transmission
-    if (lcgid != NR_INVALID_LCGID) {
-      // Update waiting bytes for this LCG
+    // Update waiting bytes for this LCG
+    if (lcgid != NR_INVALID_LCGID)
       LCG_bytes[lcgid] += lc_sched_info->LCID_buffer_remain;
-      if (!bsr_regular_triggered) {
-        bsr_regular_triggered = true;
-        trigger_regular_bsr(mac, lcid, lc_info->sr_DelayTimerApplied);
-        LOG_D(NR_MAC, "[UE %d] MAC BSR Triggered\n", mac->ue_id);
-      }
-    }
   }
 }
 
@@ -2000,21 +2081,6 @@ static void nr_ue_fill_phr(NR_UE_MAC_INST_t *mac,
   phr_info->phr_reporting = 0;
 }
 
-typedef struct {
-  uint8_t phr_len;
-  uint sdu_length_total;
-  NR_SINGLE_ENTRY_PHR_MAC_CE phr;
-  type_bsr_t bsr;
-  uint8_t *pdu_end;
-  uint8_t *end_for_tailer;
-  uint8_t *cur_ptr;
-  uint num_sdus;
-  // int highest_priority = 16;
-  //  variable used to store the lcid data status during lcp
-  bool lcids_data_status[NR_MAX_NUM_LCID];
-  uint32_t lcp_allocation_counter;
-} NR_UE_MAC_CE_INFO;
-
 static uint8_t nr_locate_BsrIndexByBufferSize(int size, int value)
 {
   if (value == 0) {
@@ -2053,7 +2119,7 @@ static uint8_t nr_locate_BsrIndexByBufferSize(int size, int value)
   }
 }
 
-static void nr_ue_get_sdu_mac_ce_pre(NR_UE_MAC_INST_t *mac,
+void nr_ue_get_sdu_mac_ce_pre(NR_UE_MAC_INST_t *mac,
                                      frame_t frame,
                                      slot_t slot,
                                      uint8_t *ulsch_buffer,
@@ -2084,8 +2150,11 @@ static void nr_ue_get_sdu_mac_ce_pre(NR_UE_MAC_INST_t *mac,
     int size_for_short = sizeof(NR_BSR_SHORT) + sizeof(NR_MAC_SUBHEADER_FIXED);
     if (num_lcg_id_with_data > 1 && buflen >= size_for_long)
       bsr_len = size_for_long;
-    else if ((num_lcg_id_with_data > 0 && buflen >= size_for_short)
-             || mac->scheduling_info.BSR_reporting_active & NR_BSR_TRIGGER_PERIODIC)
+    // Deliberate deviation from TS 38.321 5.4.5: with more than one LCG a regular/periodic
+    // BSR should be Long, but if the grant can't hold it we report a Short BSR
+    // (highest priority LCG) instead of nothing
+    else if (buflen >= size_for_short
+             && (num_lcg_id_with_data > 0 || (mac->scheduling_info.BSR_reporting_active & NR_BSR_TRIGGER_PERIODIC)))
       bsr_len = size_for_short;
   }
   nr_phr_info_t *phr_info = &mac->scheduling_info.phr_info;
@@ -2155,20 +2224,29 @@ static void nr_ue_get_sdu_mac_ce_post(NR_UE_MAC_INST_t *mac,
   for (int lcg_id = 0; lcg_id < NR_MAX_NUM_LCGID; lcg_id++)
     num_lcg_id_with_data += LCG_bytes[lcg_id] > 0;
   int long_bsr_sz = num_lcg_id_with_data + sizeof(NR_BSR_LONG) + sizeof(NR_MAC_SUBHEADER_SHORT);
-  if (num_lcg_id_with_data < 2 && padding_len >= short_bsr_sz) {
+  // regular or periodic BSR triggered
+  bool regular_or_periodic = sched_info->BSR_reporting_active & (NR_BSR_TRIGGER_REGULAR | NR_BSR_TRIGGER_PERIODIC);
+  bool long_fits = padding_len >= long_bsr_sz;
+  /* Short BSR is reported when:
+     - at most one LCG has data (TS 38.321 5.4.5), or
+     - regular/periodic BSR with more than one LCG, but the grant can't hold the Long BSR.
+       This is a deliberate deviation from the spec (which requires Long), so that the gNB
+       still gets the buffer status of the highest priority LCG. Must stay in sync with _pre. */
+  if (padding_len >= short_bsr_sz && (num_lcg_id_with_data < 2 || (regular_or_periodic && !long_fits))) {
     mac_ce_p->bsr.type_bsr = b_short;
     mac_ce_p->bsr.bsr.s.LcgID = lcg_id_bsr_max;
     mac_ce_p->bsr.bsr.s.Buffer_size =
         nr_locate_BsrIndexByBufferSize(NR_SHORT_BSR_TABLE_SIZE, LCG_bytes[lcg_id_bsr_max]);
     LOG_D(NR_MAC,
-          "[UE %d] sfn %d.%d BSR Trigger=0x%x report SHORT BSR with level %d for LCGID %d\n",
+          "[UE %d] sfn %d.%d BSR Trigger=0x%x report SHORT BSR with level %d (%d bytes) for LCGID %d\n",
           mac->ue_id,
           frame,
           slot,
           sched_info->BSR_reporting_active,
           mac_ce_p->bsr.bsr.s.Buffer_size,
+          LCG_bytes[lcg_id_bsr_max],
           lcg_id_bsr_max);
-  } else if (padding_len >= long_bsr_sz) {
+  } else if (long_fits) {
     /* if the number of padding bits is equal to or larger than the size of the Long BSR plus its subheader,
        report Long BSR whatever periodic or regular BSR*/
     mac_ce_p->bsr.type_bsr = b_long;
@@ -2195,7 +2273,8 @@ static void nr_ue_get_sdu_mac_ce_post(NR_UE_MAC_INST_t *mac,
     mac_ce_p->bsr.bsr.s.LcgID = lcg_id_bsr_max;
     mac_ce_p->bsr.bsr.s.Buffer_size =
         nr_locate_BsrIndexByBufferSize(NR_SHORT_BSR_TABLE_SIZE, LCG_bytes[lcg_id_bsr_max]);
-  } else if (padding_len >= sizeof(NR_BSR_LONG) + sizeof(NR_MAC_SUBHEADER_SHORT)) {
+  } else if (padding_len > sizeof(NR_BSR_LONG) + sizeof(NR_MAC_SUBHEADER_SHORT)) {
+    // needs room for the bitmap, the subheader and at least one LCG entry
     mac_ce_p->bsr.type_bsr = b_long_trunc;
     //  Fixme: this should be sorted by (TS 38.321, 5.4.5)
     // the logical channels having data available for
@@ -2640,7 +2719,7 @@ void nr_ue_ul_scheduler(NR_UE_MAC_INST_t *mac, nr_uplink_indication_t *ul_info)
 
   // Schedule ULSCH only if the current frame and slot match those in ul_config_req
   // AND if a UL grant (UL DCI or Msg3) has been received (as indicated by num_pdus)
-  uint8_t ulsch_input_buffer_array[FAPI_NR_UL_CONFIG_LIST_NUM][MAX_NUM_NR_ULSCH_SEGMENTS * 1056];
+  uint8_t ulsch_input_buffer_array[FAPI_NR_UL_CONFIG_LIST_NUM][MAX_NUM_NR_XLSCH_SEGMENTS_PER_LAYER * NR_MAX_NB_LAYERS * 1056];
   int number_of_pdus = 0;
 
   /* Stale ul_config (frame mismatch on a slot-indexed buffer) must not abort the
@@ -2754,9 +2833,11 @@ void nr_ue_ul_scheduler(NR_UE_MAC_INST_t *mac, nr_uplink_indication_t *ul_info)
 
   if(mac->state == UE_CONNECTED)
     nr_update_sr(mac, BSRsent);
-  // Global variables implicit logic
-  // far away, BSR_reporting_active is set
-  mac->scheduling_info.BSR_reporting_active = NR_BSR_TRIGGER_NONE;
+  // Triggered BSRs stay pending until a BSR is included in a transmitted MAC PDU (TS 38.321 5.4.5)
+  if (BSRsent) {
+    mac->scheduling_info.BSR_reporting_active = NR_BSR_TRIGGER_NONE;
+    mac->scheduling_info.regularBSR_trigger_lcid = 0;
+  }
 
   // update Bj for all active lcids before LCP procedure
   if (mac->current_UL_BWP) {

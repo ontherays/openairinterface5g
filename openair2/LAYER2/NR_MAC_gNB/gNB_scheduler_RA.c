@@ -763,8 +763,8 @@ static unsigned int get_slot_RA(const NR_ServingCellConfigCommon_t *scc,
   return slot_RA;
 }
 
-void nr_initiate_ra_proc(module_id_t module_idP,
-                         int phy_id,
+void nr_initiate_ra_proc(gNB_MAC_INST *nr_mac,
+                         nr_cell_sched_t *cell,
                          frame_t frame,
                          int slot,
                          uint16_t preamble_index,
@@ -773,15 +773,11 @@ void nr_initiate_ra_proc(module_id_t module_idP,
                          int16_t timing_offset,
                          uint32_t preamble_power)
 {
-  gNB_MAC_INST *nr_mac = RC.nrmac[module_idP];
-  nr_cell_sched_t* cell = nr_mac_get_cell_by_phy_id(nr_mac, phy_id);
-  NR_SCHED_LOCK(&nr_mac->sched_lock);
   /* check if preamble exists (NSA, HO cases) */
   NR_UE_info_t *UE = get_existing_ra(nr_mac, cell, preamble_index);
   if ((get_softmodem_params()->nsa || get_softmodem_params()->do_ra) && !UE) {
     /* we are in NSA, but no UE has been configured => we ignore it */
     LOG_W(NR_MAC, "random access with preamble %d: no pre-configured RA process found\n", preamble_index);
-    NR_SCHED_UNLOCK(&nr_mac->sched_lock);
     return;
   }
 
@@ -827,10 +823,9 @@ void nr_initiate_ra_proc(module_id_t module_idP,
     /* in CBRA: we don't know this UE yet. There might be CFRA (e.g., HO IN SA)
      * where we know the UE */
     rnti_t rnti;
-    bool rnti_found = nr_mac_get_new_rnti(&nr_mac->UE_info, &rnti);
+    bool rnti_found = nr_mac_get_new_rnti(&nr_mac->UE_info, cell->common_channels.ServingCellConfigCommon, &rnti);
     if (!rnti_found) {
       LOG_E(NR_MAC, "initialisation random access: no more available RNTIs for new UE\n");
-      NR_SCHED_UNLOCK(&nr_mac->sched_lock);
       return;
     }
 
@@ -838,7 +833,6 @@ void nr_initiate_ra_proc(module_id_t module_idP,
     if (!add_new_ra_ue(&nr_mac->UE_info, UE)) {
       LOG_E(NR_MAC, "FAILURE: %4d.%2d initiating RA procedure for preamble index %d: no free RA process\n", frame, slot, preamble_index);
       release_nr_ue_inst(&nr_mac->UE_info.uid_allocator, UE);
-      NR_SCHED_UNLOCK(&nr_mac->sched_lock);
       return;
     }
   }
@@ -886,8 +880,6 @@ void nr_initiate_ra_proc(module_id_t module_idP,
 
   // Configure RA BWP
   configure_UE_BWP(cell, scc, UE, true, NR_SearchSpace__searchSpaceType_PR_common, -1, -1);
- 
-  NR_SCHED_UNLOCK(&nr_mac->sched_lock);
 }
 
 static void start_ra_contention_resolution_timer(NR_RA_t *ra, const long ra_ContentionResolutionTimer, const int K2, const int scs)
@@ -996,6 +988,16 @@ static void nr_generate_Msg3_retransmission(nr_cell_sched_t *cell,
     return;
   }
 
+  // Find a CCE before publishing either the PUSCH or its UL DCI.
+  int aggregation_level;
+  int CCEIndex = get_cce_index(cell, slot, 0, &aggregation_level, beam_dci.idx, ss, coreset, &UE->UE_sched_ctrl.sched_pdcch, 0);
+  if (CCEIndex < 0) {
+    LOG_E(NR_MAC, "UE %04x cannot find free CCE!\n", UE->rnti);
+    reset_beam_status(&cell->beam_info, sched.f, sched.s, UE->UE_beam_index, slots_frame, beam_ul.new_beam);
+    reset_beam_status(&cell->beam_info, frame, slot, UE->UE_beam_index, slots_frame, beam_dci.new_beam);
+    return;
+  }
+
   sched_pusch.rbStart = rbStart;
   LOG_I(NR_MAC,
         "%4d%2d: RA RNTI %04x Cell ID %lu Scheduling retransmission of Msg3 in (%d,%d)\n",
@@ -1043,21 +1045,6 @@ static void nr_generate_Msg3_retransmission(nr_cell_sched_t *cell,
     ul_dci_req->numPdus += 1;
     nr_configure_pdcch(pdcch_pdu_rel15, coreset, &UE->UE_sched_ctrl.sched_pdcch);
     cell->pdcch_pdu_idx[coresetid] = pdcch_pdu_rel15;
-  }
-
-  int aggregation_level;
-  int CCEIndex = get_cce_index(cell, slot, 0,
-                               &aggregation_level,
-                               beam_dci.idx,
-                               ss,
-                               coreset,
-                               &UE->UE_sched_ctrl.sched_pdcch,
-                               0);
-  if (CCEIndex < 0) {
-    LOG_E(NR_MAC, "UE %04x cannot find free CCE!\n", UE->rnti);
-    reset_beam_status(&cell->beam_info, sched.f, sched.s, UE->UE_beam_index, slots_frame, beam_ul.new_beam);
-    reset_beam_status(&cell->beam_info, frame, slot, UE->UE_beam_index, slots_frame, beam_dci.new_beam);
-    return;
   }
 
   // Fill PDCCH DL DCI PDU
@@ -2075,13 +2062,13 @@ static void nr_generate_Msg4_MsgB(gNB_MAC_INST *nr_mac,
       AssertFatal(sched_ctrl->available_dl_harq.head >= 0,
                   "UE context not initialized: no HARQ processes found\n");
       current_harq_pid = sched_ctrl->available_dl_harq.head;
-      remove_front_nr_list(&sched_ctrl->available_dl_harq);
+      id_list_pop_front(&sched_ctrl->available_dl_harq);
     }
 
     NR_UE_harq_t *harq = &sched_ctrl->harq_processes[current_harq_pid];
     NR_sched_pucch_t *pucch = &sched_ctrl->sched_pucch[alloc];
     DevAssert(!harq->is_waiting);
-    add_tail_nr_list(&sched_ctrl->feedback_dl_harq, current_harq_pid);
+    id_list_push_back(&sched_ctrl->feedback_dl_harq, current_harq_pid);
     harq->feedback_slot = pucch->ul_slot;
     harq->feedback_frame = pucch->frame;
     harq->is_waiting = true;
@@ -2244,11 +2231,11 @@ bool nr_check_Msg4_MsgB_Ack(gNB_MAC_INST *nr_mac, nr_cell_sched_t *cell, frame_t
       }
     } else {
       LOG_I(NR_MAC, "%4d.%2d UE %04x: RA Procedure failed at %s!\n", frame, slot, UE->rnti, ra_type_str);
-      nr_mac_trigger_ul_failure(sched_ctrl, UE->current_DL_BWP.scs);
+      nr_mac_trigger_link_failure(UE);
     }
 
     if (sched_ctrl->retrans_dl_harq.head >= 0) {
-      remove_nr_list(&sched_ctrl->retrans_dl_harq, current_harq_pid);
+      id_list_remove(&sched_ctrl->retrans_dl_harq, current_harq_pid);
     }
   } else {
     LOG_I(NR_MAC, "(UE %04x) Received Nack in %s, preparing retransmission!\n", UE->rnti, ra_type_str);
@@ -2276,14 +2263,14 @@ void nr_schedule_RA(gNB_MAC_INST *mac,
     if (ra->ra_state != nrRA_gNB_IDLE)
       LOG_D(NR_MAC, "UE %04x frame.slot %d.%d RA state: %d\n", UE->rnti, frameP, slotP, ra->ra_state);
 
-    // Check RA Contention Resolution timer (TODO check this procedure)
-    if (ra->ra_type == RA_4_STEP && ra->ra_state > nrRA_WAIT_Msg3) {
+    // Check RA Contention Resolution timer
+    if (ra->ra_type == RA_4_STEP && ra->ra_state >= nrRA_WAIT_Msg3) {
       ra->contention_resolution_timer--;
       if (ra->contention_resolution_timer == 0) {
         LOG_W(NR_MAC, "(%d.%d) RA Contention Resolution timer expired for UE 0x%04x, RA procedure failed...\n", frameP, slotP, UE->rnti);
         bool requested = false;
         if (UE->CellGroup) // request if we did not reject the UE
-          requested = nr_mac_request_release_ue(mac, UE->rnti);
+          requested = nr_mac_request_release_ue(mac, UE);
         if (!requested)
           to_release[num_release++] = UE->rnti;
         continue;

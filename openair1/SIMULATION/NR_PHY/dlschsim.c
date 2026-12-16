@@ -27,6 +27,7 @@
 #include "nfapi/oai_integration/vendor_ext.h"
 #include "openair1/PHY/phy_extern_nr_ue.h"
 #include "nfapi/open-nFAPI/fapi/inc/nr_fapi_p5_utils.h"
+#include "PHY/nr_phy_common/inc/nr_phy_common.h"
 
 //#define DEBUG_NR_DLSCHSIM
 
@@ -94,7 +95,8 @@ int main(int argc, char **argv)
   int Tbslbrm = 950984;
 
   if ((uniqCfg = load_configmodule(argc, argv, CONFIG_ENABLECMDLINEONLY)) == 0) {
-    exit_fun("[NR_DLSCHSIM] Error, configuration module init failed\n");
+    fprintf(stderr, "configuration module init failed\n");
+    return -1;
   }
 
   randominit();
@@ -358,10 +360,10 @@ int main(int argc, char **argv)
 
   NR_UE_DLSCH_t dlsch_ue[NR_MAX_NB_LAYERS > 4 ? 2 : 1] = {0};
   int num_codeword = NR_MAX_NB_LAYERS > 4 ? 2 : 1;
-  nr_ue_dlsch_init(dlsch_ue, num_codeword, 5);
+  nr_ue_dlsch_init(dlsch_ue, num_codeword, 6);
   for (int i=0; i < num_codeword; i++)
     dlsch_ue[0].rnti = n_rnti;
-  nr_init_dl_harq_processes(UE->dl_harq_processes, 8, nb_rb);
+  nr_init_dl_harq_processes(UE->dl_harq_processes, 8, nb_rb, NR_MAX_NB_LAYERS);
 
   unsigned char harq_pid = 0; //dlsch->harq_ids[subframe];
   NR_gNB_DLSCH_t *dlsch = &gNB->dlsch[0];
@@ -405,6 +407,7 @@ int main(int argc, char **argv)
   harq_process->activated_frame = proc.frame_rx;
   harq_process->activated_slot = proc.nr_slot_rx;
   fapi_nr_dl_config_dlsch_pdu_rel15_t dlsch_config;
+  dlsch_config.cw_info[0].tb_idx = 0;
   dlsch_config.cw_info[0].mcs = Imcs;
   dlsch_config.mcs_table = mcs_table;
   dlsch_config.number_rbs = nb_rb;
@@ -466,13 +469,13 @@ int main(int argc, char **argv)
 			exit(-1);
 #endif
 
-      int a_segments = MAX_NUM_NR_DLSCH_SEGMENTS; // number of segments to be allocated
+      int a_segments = MAX_NUM_NR_XLSCH_SEGMENTS_PER_LAYER * Nl; // number of segments to be allocated
       int num_rb = dlsch_config.number_rbs;
       if (num_rb != 273) {
-        a_segments = a_segments*num_rb;
-        a_segments = (a_segments/273)+1;
+        a_segments = a_segments * num_rb;
+        a_segments = (a_segments / 273) + 1;
       }
-      uint32_t dlsch_bytes = a_segments*1056;  // allocated bytes per segment
+      uint32_t dlsch_bytes = a_segments * 1056;  // allocated bytes per segment
       __attribute__ ((aligned(32))) uint8_t b[dlsch_bytes];
       nr_dlsch_decoding(UE,
                         &proc,

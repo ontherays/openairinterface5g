@@ -18,12 +18,6 @@
 
 configmodule_interface_t *uniqCfg = NULL;
 
-void exit_function(const char *file, const char *function, const int line, const char *s, const int assert_not_exit)
-{
-  fprintf(stderr, "Exit function called from %s:%d in %s(). Message: %s\n", file, line, function, s);
-  exit(1);
-}
-
 void generate_random_signal_interleaved(float **sig_interleaved, int nb_ant, int num_samples)
 {
   for (int i = 0; i < nb_ant; i++) {
@@ -582,9 +576,9 @@ int main(int argc, char **argv)
     free(d_tx_sig_batch);
 #else
     cudaFree(d_tx_sig_batch);
+#endif
     if (h_tx_sig_batch_interleaved)
       free(h_tx_sig_batch_interleaved);
-#endif
     cudaFree(d_intermediate_sig_batch);
     cudaFree(d_final_output_batch);
     cudaFree(d_channel_coeffs_batch);

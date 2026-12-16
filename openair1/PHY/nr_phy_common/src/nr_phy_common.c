@@ -6,6 +6,7 @@
 #include <complex.h>
 #include "common/utils/bits.h"
 #include "PHY/impl_defs_top.h"
+#include "common/utils/LOG/log.h"
 #include "PHY/TOOLS/tools_defs.h"
 #ifdef __aarch64__
 #define USE_128BIT
@@ -41,6 +42,112 @@ void init_delay_table(uint16_t ofdm_symbol_size,
   }
 }
 
+/* L1 norm of n int16 values */
+static int64_t l1_norm_i16(const int16_t *x, int n)
+{
+  simde__m256i acc = simde_mm256_setzero_si256();
+  int i = 0;
+  for (; i + 16 <= n; i += 16) {
+    const simde__m256i v = simde_mm256_loadu_si256((const simde__m256i *)(x + i));
+    acc = simde_mm256_add_epi32(acc, simde_mm256_abs_epi32(simde_mm256_cvtepi16_epi32(simde_mm256_castsi256_si128(v))));
+    acc = simde_mm256_add_epi32(acc, simde_mm256_abs_epi32(simde_mm256_cvtepi16_epi32(simde_mm256_extracti128_si256(v, 1))));
+  }
+  int32_t lane[8];
+  simde_mm256_storeu_si256((simde__m256i *)lane, acc);
+  int64_t l1 = 0;
+  for (int k = 0; k < 8; k++)
+    l1 += lane[k];
+  for (; i < n; i++)
+    l1 += abs(x[i]);
+  return l1;
+}
+
+/* smallest right shift of the input for which the n-point IDFT output fits int16 with one bit of margin
+ * (2n bounds the rounding of the shift). The bound is on the output: it holds for contiguous inputs such as the LS
+ * estimates, a sparse comb input (stride >= 4) can still saturate inside the IDFT stages */
+int nr_idft_prescale_shift(const c16_t *x, int n)
+{
+  // sum of |re| + |im|, which is at least the sum of |x|: the bound is conservative by at most a factor sqrt(2)
+  const int64_t l1 = l1_norm_i16((const int16_t *)x, 2 * n);
+  int shift = 0;
+  while (shift < 16) {
+    const int64_t bound = (l1 >> shift) + 2 * (int64_t)n;
+    if (bound * bound <= 16384LL * 16384 * n)
+      break;
+    shift++;
+  }
+  return shift;
+}
+
+static bool overlap_csi_symbol(int row, int l0, int l1, int symbol)
+{
+  // From Table 7.4.1.5.3-1 of 38.211
+  static const int num_l0[18] = {1, 1, 1, 1, 2, 1, 2, 2, 1, 2, 2, 2, 2, 2, 4, 2, 2, 4};
+  int n = num_l0[row - 1];
+  if (symbol >= l0 && symbol < l0 + n)
+    return true;
+  // check also l1 if relevant
+  if (row == 13 || row == 14 || row == 16 || row == 17) {
+    // two consecutive symbols including l1
+    if (symbol >= l1 && symbol < l1 + 2)
+      return true;
+  }
+  return false;
+}
+
+uint32_t build_csi_overlap_bitmap(int row, int l0, int l1, int density, int freq_domain, int dlsch_symbol)
+{
+  if (!overlap_csi_symbol(row, l0, l1, dlsch_symbol))
+    return 0;
+
+  // LS 16 bits for even RBs, MS 16 bits for odd RBs
+  uint32_t csi_res_bitmap = 0;
+  // From Table 7.4.1.5.3-1 of 38.211
+  static const int num_k[18] = {1, 1, 1, 1, 1, 4, 2, 2, 6, 3, 4, 4, 3, 3, 3, 4, 4, 4};
+  int num_kp = 1;
+  int mult = 1;
+  int k0_step = 0;
+  int num_k0 = 1;
+  switch (row) {
+    case 1:
+      k0_step = 4;
+      num_k0 = 3;
+      break;
+    case 2:
+      break;
+    case 4:
+      num_kp = 2;
+      mult = 4;
+      k0_step = 2;
+      num_k0 = 2;
+      break;
+    default:
+      num_kp = 2;
+      mult = 2;
+  }
+  int found = 0;
+  int bit = 0;
+  uint32_t temp_res_map = 0;
+  while (found < num_k[row - 1]) {
+    if ((freq_domain >> bit) & 0x01) {
+      for (int k0 = 0; k0 < num_k0; k0++) {
+        for (int kp = 0; kp < num_kp; kp++) {
+          int re = (bit * mult) + (k0 * k0_step) + kp;
+          temp_res_map |= (1 << re);
+        }
+      }
+      found++;
+    }
+    bit++;
+    AssertFatal(bit < 13, "Couldn't find %d positive bits in bitmap %d for CSI freq. domain\n", num_k[row - 1], freq_domain);
+  }
+  if (density < 2)
+    csi_res_bitmap = (temp_res_map << (16 * density));
+  else
+    csi_res_bitmap = (temp_res_map | (temp_res_map << 16));
+  return csi_res_bitmap;
+}
+
 void freq2time(uint16_t ofdm_symbol_size, int16_t *freq_signal, int16_t *time_signal)
 {
   const idft_size_idx_t idft_size = get_idft(ofdm_symbol_size);
@@ -49,10 +156,23 @@ void freq2time(uint16_t ofdm_symbol_size, int16_t *freq_signal, int16_t *time_si
 
 void nr_est_delay(int ofdm_symbol_size, const c16_t *ls_est, c16_t *ch_estimates_time, delay_t *delay)
 {
-  idft(get_idft(ofdm_symbol_size), (int16_t *)ls_est, (int16_t *)ch_estimates_time, 1);
+  // prescale the input so that the IDFT output fits int16; delay_max_val is returned unscaled
+  const int shift = nr_idft_prescale_shift(ls_est, ofdm_symbol_size);
+  const c16_t *in = ls_est;
+  c16_t scaled[shift ? ofdm_symbol_size : 1] __attribute__((aligned(32)));
+  if (shift) {
+    int i = 0;
+    for (; i + 8 <= ofdm_symbol_size; i += 8)
+      simde_mm256_storeu_si256((simde__m256i *)(scaled + i),
+                               simde_mm256_srai_epi16(simde_mm256_loadu_si256((const simde__m256i *)(ls_est + i)), shift));
+    for (; i < ofdm_symbol_size; i++)
+      scaled[i] = (c16_t){ls_est[i].r >> shift, ls_est[i].i >> shift};
+    in = scaled;
+  }
+  idft(get_idft(ofdm_symbol_size), (int16_t *)in, (int16_t *)ch_estimates_time, 1);
 
   int max_pos = delay->delay_max_pos;
-  int max_val = delay->delay_max_val;
+  int64_t max_val = delay->delay_max_val >> (2 * shift);
   const int sync_pos = 0;
 
   uint64_t mean_val = 0;
@@ -70,7 +190,7 @@ void nr_est_delay(int ofdm_symbol_size, const c16_t *ls_est, c16_t *ch_estimates
     max_pos = max_pos - ofdm_symbol_size;
 
   delay->delay_max_pos = max_pos;
-  delay->delay_max_val = max_val;
+  delay->delay_max_val = max_val << (2 * shift);
 
   // The peak in general is quite clear. It only gives a small peak when the noise is high, generally obtaining an incorrect
   // estimated delay, and causing the delay compensation to worsen the result instead of improving it. After analyzing several

@@ -20,7 +20,6 @@
 #include "PHY/defs_gNB.h"
 #include "PHY/sse_intrin.h"
 #include "PHY/CODING/nrSmallBlock/nr_small_block_defs.h"
-#include "PHY/NR_TRANSPORT/nr_transport_common_proto.h"
 #include "PHY/NR_TRANSPORT/nr_transport_proto.h"
 #include "PHY/NR_REFSIG/nr_refsig.h"
 #include "common/utils/LOG/log.h"
@@ -48,43 +47,19 @@ void nr_fill_pucch(PHY_VARS_gNB *gNB, int frame, int slot, nfapi_nr_pucch_pdu_t 
     int bitmap = SL_to_bitmap(pucch_pdu->start_symbol_index, pucch_pdu->nr_of_symbols);
     const nfapi_nr_spatial_stream_index_t *p = &pucch_pdu->param_v4;
     const uint16_t ant_port = p->numSpatialStreamIndices > 0 ? p->spatialStreamIndices[0] : 0;
-    beam_index_allocation(fapi_beam_idx, ant_port, 1, NR_SYMBOLS_PER_SLOT, slot, bitmap, gNB->frame_parms.nb_antennas_rx, gNB->common_vars.beam_id);
+    beam_index_allocation(fapi_beam_idx,
+                          ant_port,
+                          1,
+                          NR_SYMBOLS_PER_SLOT,
+                          slot,
+                          bitmap,
+                          gNB->frame_parms.nb_antennas_rx,
+                          gNB->common_vars.num_beams_period,
+                          gNB->common_vars.beam_id);
   }
   bool found = spsc_q_put(&gNB->pucch_queue, &pucch, sizeof(pucch));
   if (!found)
     LOG_W(NR_PHY, "PUCCH list is full: dropping PUCCH UE %04x\n", pucch_pdu->rnti);
-}
-
-int get_pucch0_cs_lut_index(PHY_VARS_gNB *gNB, const nfapi_nr_pucch_pdu_t *pucch_pdu)
-{
-#ifdef DEBUG_NR_PUCCH_RX
-  printf("getting index for LUT with %d entries, Nid %d\n", gNB->pucch0_lut.nb_id, pucch_pdu->hopping_id);
-#endif
-
-  int i;
-  for (i = 0; i < gNB->pucch0_lut.nb_id; i++) {
-    if (gNB->pucch0_lut.Nid[i] == pucch_pdu->hopping_id)
-      break;
-  }
-
-  if (i < gNB->pucch0_lut.nb_id) {
-#ifdef DEBUG_NR_PUCCH_RX
-  printf("found index %d\n", i);
-#endif
-  return (i);
-  }
-
-#ifdef DEBUG_NR_PUCCH_RX
-  printf("Initializing PUCCH0 LUT index %i with Nid %d\n", i, pucch_pdu->hopping_id);
-#endif
-  // initialize
-  gNB->pucch0_lut.Nid[gNB->pucch0_lut.nb_id] = pucch_pdu->hopping_id;
-  for (int slot = 0; slot < 10 << pucch_pdu->subcarrier_spacing; slot++)
-    for (int symbol = 0; symbol < 14; symbol++)
-      gNB->pucch0_lut.lut[gNB->pucch0_lut.nb_id][slot][symbol] =
-          (int)floor(nr_cyclic_shift_hopping(pucch_pdu->hopping_id, 0, 0, symbol, 0, slot) / 0.5235987756);
-  gNB->pucch0_lut.nb_id++;
-  return (gNB->pucch0_lut.nb_id - 1);
 }
 
 static const int16_t idft12_re[12][12] = {
@@ -113,6 +88,8 @@ static const int16_t idft12_im[12][12] = {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
                                           {0, -23170, 0, 23170, 0, -23170, 0, 23170, 0, -23170, 0, 23170},
                                           {0, -20066, -20066, 0, 20066, 20066, 0, -20066, -20066, 0, 20066, 20066},
                                           {0, -11585, -20066, -23170, -20066, -11585, 0, 11585, 20066, 23170, 20066, 11585}};
+
+
 //************************************************************************//
 void nr_decode_pucch0(PHY_VARS_gNB *gNB,
                       c16_t **rxdataF,
@@ -168,7 +145,7 @@ void nr_decode_pucch0(PHY_VARS_gNB *gNB,
         mcs[0],
         pucch_pdu->initial_cyclic_shift);
 
-  int cs_ind = get_pucch0_cs_lut_index(gNB, pucch_pdu);
+  int cs_ind = nr_pucch0_lut_index(&gNB->pucch0_lut, pucch_pdu->hopping_id, pucch_pdu->subcarrier_spacing);
   /*
    * Implement TS 38.211 Subclause 6.3.2.3.1 Sequence generation
    * Defining cyclic shift hopping TS 38.211 Subclause 6.3.2.2.2
@@ -1524,7 +1501,6 @@ void nr_decode_pucch2(PHY_VARS_gNB *gNB,
     uci_pdu->pduBitmap |= 2;
     uci_pdu->harq.harq_crc = decoderState;
     int harq_bytes = (pucch_pdu->bit_len_harq + 7) / 8;
-    uci_pdu->harq.harq_payload = calloc_or_fail(harq_bytes, sizeof(uint8_t));
     LOG_D(PHY, "[DLSCH/PDSCH/PUCCH2] %d.%d HARQ bytes (%d) Decoder state %d\n", frame, slot, harq_bytes, decoderState);
     set_uci_payload(&decodedPayload[0], pucch_pdu->bit_len_harq, harq_bytes, uci_pdu->harq.harq_payload, frame, slot);
   }
@@ -1532,7 +1508,6 @@ void nr_decode_pucch2(PHY_VARS_gNB *gNB,
   if (pucch_pdu->sr_flag == 1) {
     uci_pdu->pduBitmap |= 1;
     uci_pdu->sr.sr_bit_len = 1;
-    uci_pdu->sr.sr_payload = malloc(1);
     uci_pdu->sr.sr_payload[0] = decodedPayload[0] & 1;
     decodedPayload[0] = decodedPayload[0] >> 1;
   }
@@ -1542,7 +1517,6 @@ void nr_decode_pucch2(PHY_VARS_gNB *gNB,
     uci_pdu->csi_part1.csi_part1_bit_len = pucch_pdu->bit_len_csi_part1;
     uci_pdu->csi_part1.csi_part1_crc = decoderState;
     int csi_bytes = (pucch_pdu->bit_len_csi_part1 + 7) / 8;
-    uci_pdu->csi_part1.csi_part1_payload = calloc_or_fail(csi_bytes, sizeof(uint8_t));
     set_uci_payload(&decodedPayload[0], pucch_pdu->bit_len_csi_part1, csi_bytes, uci_pdu->csi_part1.csi_part1_payload, frame, slot);
   }
 

@@ -167,9 +167,10 @@ int ngap_gNB_handle_nas_first_req(instance_t instance, ngap_nas_first_req_t *UEf
 
   /* Create and store NGAP UE context */
   ngap_gNB_ue_context_t ue_desc_p = {
-    .amf_ref = amf,
-    .gNB_ue_ngap_id = UEfirstReq->gNB_ue_ngap_id,
-    .gNB_instance = instance_p,
+      .amf_ref = amf,
+      .gNB_ue_ngap_id = UEfirstReq->gNB_ue_ngap_id,
+      .amf_ue_ngap_id = NGAP_AMF_UE_NGAP_ID_UNSET,
+      .gNB_instance = instance_p,
   };
 
   // RAN UE NGAP ID (M)
@@ -279,7 +280,7 @@ int ngap_gNB_handle_nas_first_req(instance_t instance, ngap_nas_first_req_t *UEf
 }
 
 //------------------------------------------------------------------------------
-int ngap_gNB_handle_nas_downlink(sctp_assoc_t assoc_id, uint32_t stream, NGAP_NGAP_PDU_t *pdu)
+int ngap_gNB_handle_nas_downlink(sctp_assoc_t assoc_id, uint16_t stream, NGAP_NGAP_PDU_t *pdu)
 //------------------------------------------------------------------------------
 {
 
@@ -326,7 +327,7 @@ int ngap_gNB_handle_nas_downlink(sctp_assoc_t assoc_id, uint32_t stream, NGAP_NG
   if (0 == ue_desc_p->rx_stream) {
     ue_desc_p->rx_stream = stream;
   } else if (stream != ue_desc_p->rx_stream) {
-    NGAP_ERROR("[SCTP %u] Received UE-related procedure on stream %u, expecting %d\n",
+    NGAP_ERROR("[SCTP %u] Received UE-related procedure on stream %u, expecting %u\n",
                assoc_id, stream, ue_desc_p->rx_stream);
     return -1;
   }
@@ -334,7 +335,7 @@ int ngap_gNB_handle_nas_downlink(sctp_assoc_t assoc_id, uint32_t stream, NGAP_NG
   /* Is it the first outcome of the AMF for this UE ? If so store the amf
    * UE ngap id.
    */
-  if (ue_desc_p->amf_ue_ngap_id == 0) {
+  if (ue_desc_p->amf_ue_ngap_id == NGAP_AMF_UE_NGAP_ID_UNSET) {
     ue_desc_p->amf_ue_ngap_id = amf_ue_ngap_id;
   } else {
     /* We already have a amf ue ngap id check the received is the same */

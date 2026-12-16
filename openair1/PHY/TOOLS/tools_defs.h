@@ -20,7 +20,6 @@
 
 #include "common/utils/assertions.h"
 #include "common/utils/utils.h"
-#include "common/utils/LOG/log.h"
 
 #if defined(__x86_64__) || defined(__i386__)
 // Pull in only the specific AVX512 intrinsics used by rotate_cpx_vector_avx512() below, rather
@@ -88,7 +87,6 @@ extern "C" {
   else {                                                                                                                   \
     if ((resizeAllowed)                                                                                                    \
         && ((diM1) != (ArraY)->dim1 || (diM2) != (ArraY)->dim2 || (diM3) != (ArraY)->dim3 || (diM4) != (ArraY)->dim4)) {   \
-      LOG_I(PHY, "resizing %s to %d/%d/%d/%d\n", #ArraY, (diM1), (diM2), (diM3), (diM4));                                  \
       free(ArraY);                                                                                                         \
       ArraY = allocateFourDimArray(sizeof(elementType), diM1, diM2, diM3, diM4);                                           \
     } else                                                                                                                 \
@@ -252,12 +250,50 @@ extern "C" {
     };
   }
 
+__attribute__((always_inline)) static inline c16_t c32x16cumulVectVectWithSteps(c16_t *in1,
+                                                                         int *offset1,
+                                                                         const int step1,
+                                                                         c16_t *in2,
+                                                                         int *offset2,
+                                                                         const int step2,
+                                                                         const int modulo2,
+                                                                         const int N)
+{
+  int localOffset1 = *offset1;
+  int localOffset2 = *offset2;
+  c32_t cumul = {0};
+  for (int i = 0; i < N; i++) {
+    cumul = c32x16maddShift(in1[localOffset1], in2[localOffset2], cumul, 15);
+    localOffset1 += step1;
+    localOffset2 = (localOffset2 + step2) % modulo2;
+  }
+  *offset1 = localOffset1;
+  *offset2 = localOffset2;
+  return c16x32div(cumul, N);
+}
+
   __attribute__((always_inline)) inline cd_t cdMul(const cd_t a, const cd_t b)
   {
-    return (cd_t) {
-        .r = a.r * b.r - a.i * b.i,
-        .i = a.r * b.i + a.i * b.r
-    };
+    return (cd_t){.r = a.r * b.r - a.i * b.i, .i = a.r * b.i + a.i * b.r};
+  }
+
+  static __attribute__((always_inline)) inline void c16adds(const c16_t *in1, const c16_t *in2, c16_t *out, int sz)
+  {
+    int i = 0;
+#ifdef __AVX512BW__
+    for (; i < (sz & ~15); i += 16)
+      _mm512_storeu_si512((__m512i *)(out + i),
+                          _mm512_adds_epi16(_mm512_loadu_si512((__m512i *)(in1 + i)), _mm512_loadu_si512((__m512i *)(in2 + i))));
+#endif
+    for (; i < (sz & ~7); i += 8)
+      simde_mm256_storeu_si256((simde__m256i *)(out + i),
+                               simde_mm256_adds_epi16(simde_mm256_loadu_si256((simde__m256i *)(in1 + i)),
+                                                      simde_mm256_loadu_si256((simde__m256i *)(in2 + i))));
+    for (; i < sz; i++) { // saturate like the SIMD loops
+      const int r = in1[i].r + in2[i].r, im = in1[i].i + in2[i].i;
+      out[i].r = r > INT16_MAX ? INT16_MAX : r < INT16_MIN ? INT16_MIN : r;
+      out[i].i = im > INT16_MAX ? INT16_MAX : im < INT16_MIN ? INT16_MIN : im;
+    }
   }
 
   /**
@@ -294,6 +330,7 @@ extern "C" {
                                                                               c16_t *y,
                                                                               const int N)
   {
+#ifdef __AVX2__
     // Default implementation for x86
     const int8_t makePairs[32] __attribute__((aligned(32)))={
       0,1,0+16,1+16,
@@ -321,6 +358,22 @@ extern "C" {
       y128++;
       x128++;
     }
+#else
+    // Without AVX2, SIMDE implements simde_mm256_mulhrs_epi16() with a C loop, which clang doesn't vectorize on Arm.
+    // The 128-bit simde_mm_mulhrs_epi16() maps to NEON.
+    const simde__m128i alpha128 = simde_mm_set1_epi32(*(int32_t *)alpha);
+    const simde__m128i *x128 = (const simde__m128i *)x;
+    simde__m128i *y128 = (simde__m128i *)y;
+    AssertFatal(N % 8 == 0, "Not implemented\n");
+    for (int i = 0; i < N / 8; i++) {
+      // x0 x0 x1 x1 x2 x2 x3 x3 and x4 x4 ... x7 x7, times alpha.r alpha.i alpha.r alpha.i ...
+      const simde__m128i lo = simde_mm_mulhrs_epi16(alpha128, simde_mm_unpacklo_epi16(x128[i], x128[i]));
+      const simde__m128i hi = simde_mm_mulhrs_epi16(alpha128, simde_mm_unpackhi_epi16(x128[i], x128[i]));
+      // doubled, as above
+      y128[2 * i] = simde_mm_adds_epi16(simde_mm_adds_epi16(lo, lo), y128[2 * i]);
+      y128[2 * i + 1] = simde_mm_adds_epi16(simde_mm_adds_epi16(hi, hi), y128[2 * i + 1]);
+    }
+#endif
   }
 
 /*!\fn void multadd_real_vector_complex_scalar(int16_t *x,int16_t *alpha,int16_t *y,uint32_t N)
@@ -413,9 +466,10 @@ static __attribute__((always_inline)) inline void mult_complex_vectors(const c16
   const simde__m256i conj256 = simde_mm256_set_epi16(-1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1);
   // shift count in a register: on Arm, slli maps to vshlq_n, which clang only accepts with a constant count
   const simde__m128i shift_im = simde_mm_cvtsi32_si128(16 - shift);
-  int i;
+  int i = 0;
+#ifdef __AVX2__
   // do 8 multiplications at a time
-  for (i = 0; i < size - 7; i += 8) {
+  for (; i < size - 7; i += 8) {
     const simde__m256i i1 = simde_mm256_loadu_si256((simde__m256i *)(in1 + i));
     const simde__m256i i2 = simde_mm256_loadu_si256((simde__m256i *)(in2 + i));
     const simde__m256i i2swap = simde_mm256_shuffle_epi8(i2, complex_shuffle256);
@@ -425,7 +479,9 @@ static __attribute__((always_inline)) inline void mult_complex_vectors(const c16
     simde_mm256_storeu_si256((simde__m256i *)(out + i),
                              simde_mm256_blend_epi16(simde_mm256_srai_epi32(re, shift), simde_mm256_sll_epi32(im, shift_im), 0xAA));
   }
-  if (size - i > 4) {
+#endif
+  // 4 at a time, for all of them without AVX2: simde_mm256_sign_epi16() is then a C loop, which clang doesn't vectorize
+  for (; i < size - 3; i += 4) {
     const simde__m128i i1 = simde_mm_loadu_si128((simde__m128i *)(in1 + i));
     const simde__m128i i2 = simde_mm_loadu_si128((simde__m128i *)(in2 + i));
     const simde__m128i i2swap = simde_mm_shuffle_epi8(i2, *(simde__m128i *)&complex_shuffle256);
@@ -434,7 +490,6 @@ static __attribute__((always_inline)) inline void mult_complex_vectors(const c16
     const simde__m128i im = simde_mm_madd_epi16(i1, i2swap);
     simde_mm_storeu_si128((simde__m128i *)(out + i),
                           simde_mm_blend_epi16(simde_mm_srai_epi32(re, shift), simde_mm_sll_epi32(im, shift_im), 0xAA));
-    i += 4;
   }
   for (; i < size; i++)
     out[i] = c16mulShift(in1[i], in2[i], shift);
@@ -746,6 +801,27 @@ typedef  void(*dftfunc_t)(uint8_t sizeidx,int16_t *sigF,int16_t *sig,unsigned ch
 typedef void (*idftfunc_t)(uint8_t sizeidx, int16_t *sigF, int16_t *sig, unsigned char scale_flag);
 extern dftfunc_t dft;
 extern idftfunc_t idft;
+
+/* Pruned DFT/IDFT: only one band of subcarriers is used. The band is num_used bins starting at
+ * first_used in natural FFT order, wrapping modulo N: bins (first_used + j) % N, j = 0 .. num_used - 1.
+ * The frequency-domain buffer (N samples) has one of two layouts:
+ *  - DFT_PRUNE_NATURAL: bin k at index k (as dft()/idft());
+ *  - DFT_PRUNE_PACKED: bin (first_used + j) % N at index j. With first_used = N - nb_sc / 2 and
+ *    num_used = nb_sc this is the fftshifted layout of the NR PHY (what fftshift_inplace() produces).
+ * dft_pruned: all N output bins are written and bit-identical to dft(): NATURAL is dft(), PACKED is the
+ *   dft() output rotated by first_used, i.e. exactly dft() + fftshift_inplace() for an NR band. The
+ *   rotation is done by the output stores of the transform at almost no cost. Input: N samples, any
+ *   alignment; output: 32-byte aligned for NATURAL, any alignment for PACKED.
+ * idft_pruned: the output is bit-identical to idft() of the input with all guard bins set to zero. For an
+ *   NR band (PACKED, first_used = N - num_used / 2) the guard entries of the N-sample input are read and
+ *   must be zero; otherwise they are not used. Output 32-byte aligned. */
+#define DFT_PRUNE_NATURAL 0
+#define DFT_PRUNE_PACKED 1
+typedef void (*dftprunedfunc_t)(uint8_t sizeidx, int16_t *input, int16_t *output, int first_used, int num_used, int layout);
+extern dftprunedfunc_t dft_pruned;
+extern dftprunedfunc_t idft_pruned;
+void dft_pruned_implementation(uint8_t sizeidx, int16_t *input, int16_t *output, int first_used, int num_used, int layout);
+void idft_pruned_implementation(uint8_t sizeidx, int16_t *input, int16_t *output, int first_used, int num_used, int layout);
 int load_dftslib(void);
 
 #define SZ_ENUM(Sz) DFT_##Sz,
@@ -774,7 +850,7 @@ static inline dft_size_idx_t get_dft(int size)
   switch (size) {
     FOREACH_DFTSZ(FIND_ENUM)
     default:
-      LOG_E(UTIL, "function get_dft : unsupported DFT size %d\n", size);
+      fprintf(stderr, "function get_dft : unsupported DFT size %d\n", size);
       break;
   }
   return DFT_SIZE_IDXTABLESIZE;
@@ -1202,6 +1278,8 @@ int32_t signal_energy(int32_t *,uint32_t);
 \brief Computes the signal energy per subcarrier, without DC removal
 */
 uint32_t signal_energy_nodc(const c16_t *input, uint32_t length);
+/// sum (not average) of |x|^2 over the NR_NB_SC_PER_RB samples of one PRB
+float signal_energy_prb_sum(const c16_t *input);
 
 int32_t signal_power(int32_t *,uint32_t);
 int32_t interference_power(int32_t *,uint32_t);

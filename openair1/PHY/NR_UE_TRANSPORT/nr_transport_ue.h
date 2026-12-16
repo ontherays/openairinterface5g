@@ -10,13 +10,16 @@
 #include <limits.h>
 #include "PHY/CODING/nrLDPC_decoder/nrLDPC_types.h"
 #include "nfapi/open-nFAPI/nfapi/public_inc/fapi_nr_ue_interface.h"
-#include "../NR_TRANSPORT/nr_transport_common_proto.h"
 
 typedef struct {
   /// Index of current HARQ round for this ULSCH
   uint8_t round;
   /// pointer to pdu from MAC interface (TS 36.212 V15.4.0, Sec 5.1 p. 8)
   unsigned char *payload_AB;
+  /// allocated bytes of payload_AB: the largest TB of the carrier and its CRC
+  int payload_AB_size;
+  /// Number of bits of payload_AB with the CRC (B in TS 38.212 5.2.2)
+  uint32_t B;
   /// Pointers to transport block segments
   uint8_t **c;
   /// Rate matching (Interleaving) outputs (TS 36.212 V15.4.0, Sec 5.4.2.2 p. 30)
@@ -57,9 +60,9 @@ typedef struct {
   uint8_t first_rx;
   /// DLSCH status flag indicating
   NR_SCH_status_t status;
-  /// Pointer to transport block segments
-  uint8_t *c;
 #ifdef LDPC_CUDA
+  /// Decoded transport block segments, in GPU mapped memory (otherwise on the stack of nr_dlsch_decoding())
+  uint8_t *c;
   /// Pointer to transport block segments (GPU pointer for c when using shared memory, should be the same on Jetson
   uint8_t *cdev;
 #endif

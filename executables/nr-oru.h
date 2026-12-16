@@ -75,6 +75,8 @@ typedef struct {
   time_stats_t rx;
   prach_item_t prach_item;
   oru_codebook_t codebook;
+  // UL Rx combine weights (PUSCH, PRACH): ul_codebook_weights if set, else a copy of codebook
+  oru_codebook_t ul_codebook;
   bool threequarter_fs;
 
   // Real-time Self-diagnosis metrics
@@ -83,10 +85,10 @@ typedef struct {
 
   uint64_t ul_packed_stats; // upper 32 bits: count, lower 32 bits: total_time_us in SQ4
   uint64_t ul_ant_time_max_us; // in SQ4
-  _Atomic(uint64_t) ul_dropped_jobs;
-  _Atomic(uint64_t) ul_symbols_missed;
-  _Atomic(uint64_t) ul_cal_overflow_dropped; // calendar symbol entry full (UL_CAL_JOBS_PER_SYMBOL)
-  _Atomic(uint64_t) ul_cal_horizon_dropped;  // job declared > UL_CAL_SLOTS slots ahead (beyond calendar ring)
+  uint64_t ul_dropped_jobs;
+  uint64_t ul_symbols_missed;
+  uint64_t ul_cal_overflow_dropped; // calendar symbol entry full (UL_CAL_JOBS_PER_SYMBOL)
+  uint64_t ul_cal_horizon_dropped;  // job declared > UL_CAL_SLOTS slots ahead (beyond calendar ring)
 } ORU_t;
 
 int get_oru_options(ORU_t *oru);

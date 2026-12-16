@@ -471,8 +471,8 @@ static void config_common(nr_cell_sched_t *cell, const nr_mac_config_t *config, 
         AssertFatal(re >= -1.0f && re <= 1.0f, "DBT real weight out of range [-1,1]: %f\n", re);
         AssertFatal(im >= -1.0f && im <= 1.0f, "DBT imag weight out of range [-1,1]: %f\n", im);
         c16_t q15 = convert_precoder_weight(config->bt.beam_weights[b][w]);
-        beam->txru_list[w].dig_beam_weight_Re = (uint16_t)q15.r;
-        beam->txru_list[w].dig_beam_weight_Im = (uint16_t)q15.i;
+        beam->txru_list[w].dig_beam_weight_Re = q15.r;
+        beam->txru_list[w].dig_beam_weight_Im = q15.i;
       }
     }
 
@@ -784,7 +784,8 @@ static void config_common(nr_cell_sched_t *cell, const nr_mac_config_t *config, 
    * antenna ports. The TXRU counts come from the Aerial config section; when
    * not set (0) fall back to the previous behavior. */
   const nr_aerial_config_t *aerial_cfg = &config->aerial;
-  if (config->beam_config.bf_method == BF_METHOD_PREDEFINED && !config->beam_config.beam_id_to_ru) {
+  if (NFAPI_MODE == NFAPI_MODE_AERIAL && config->beam_config.bf_method == BF_METHOD_PREDEFINED
+      && !config->beam_config.beam_id_to_ru) {
     // if we are doing BF in Aerial we need these Custom TLV. The weights are applied
     // per TXRU, so the count has to be configured rather than guessed
     AssertFatal(aerial_cfg->num_tx_ant > 0 && aerial_cfg->num_rx_ant > 0,
@@ -842,7 +843,8 @@ static void config_common(nr_cell_sched_t *cell, const nr_mac_config_t *config, 
     cfg->analog_beamforming_ve.num_beams_period_vendor_ext.value = config->beam_config.beams_per_period;
     cfg->num_tlv++;
     cfg->analog_beamforming_ve.analog_bf_vendor_ext.tl.tag = NFAPI_NR_FAPI_ANALOG_BF_VENDOR_EXTENSION_TAG;
-    cfg->analog_beamforming_ve.analog_bf_vendor_ext.value = 1;  // analog BF enabled
+    // beam IDs for the radio or fronthaul; with a digital beam table L1 applies the weights itself
+    cfg->analog_beamforming_ve.analog_bf_vendor_ext.value = config->beam_config.beam_id_to_ru;
     cfg->num_tlv++;
   } else {
     cfg->analog_beamforming_ve.analog_bf_vendor_ext.value = 0;  // analog BF disabled
@@ -902,13 +904,46 @@ static NR_beam_info_t initialize_beam_information(const NR_beam_config_t *beam_c
               beam_config->beam_duration,
               slots_per_frame);
   beam_info.beam_allocation_size = size / beam_config->beam_duration;
-  beam_info.beam_allocation = malloc16(beam_config->beams_per_period * sizeof(beam_info.beam_allocation));
+  beam_info.beam_allocation = malloc16(beam_config->beams_per_period * sizeof(*beam_info.beam_allocation));
   for (int i = 0; i < beam_config->beams_per_period; i++) {
-    beam_info.beam_allocation[i] = malloc16(beam_info.beam_allocation_size * sizeof(*beam_info.beam_allocation));
+    beam_info.beam_allocation[i] = malloc16(beam_info.beam_allocation_size * sizeof(**beam_info.beam_allocation));
     for (int j = 0; j < beam_info.beam_allocation_size; j++)
       beam_info.beam_allocation[i][j] = -1;
   }
   return beam_info;
+}
+
+void free_beam_information(NR_beam_info_t *bi)
+{
+  if (!bi->beam_allocation)
+    return;
+  /* otherwise we have a beam config */
+  for (int b = 0; b < bi->config.beams_per_period; b++)
+    free(bi->beam_allocation[b]);
+  free(bi->beam_allocation);
+}
+
+void free_sched_ctrlSIB1(nr_cell_sched_t *cell)
+{
+  if (!cell->sched_ctrlSIB1)
+    return;
+  NR_COMMON_channels_t *cc = &cell->common_channels;
+  for (int i = 0; i < get_max_ssbs(cc->ServingCellConfigCommon); i++) {
+    if (!is_ssb_configured(cc->ServingCellConfigCommon, i))
+      continue;
+    free(cell->sched_ctrlSIB1->search_space[i].controlResourceSetId);
+    free(cell->sched_ctrlSIB1->search_space[i].nrofCandidates);
+    free(cell->sched_ctrlSIB1->search_space[i].monitoringSymbolsWithinSlot->buf);
+    free(cell->sched_ctrlSIB1->search_space[i].monitoringSymbolsWithinSlot);
+    free(cell->sched_ctrlSIB1->search_space[i].monitoringSlotPeriodicityAndOffset);
+    free(cell->sched_ctrlSIB1->search_space[i].duration);
+    free(cell->sched_ctrlSIB1->search_space[i].searchSpaceType->choice.common->dci_Format0_0_AndFormat1_0);
+    free(cell->sched_ctrlSIB1->search_space[i].searchSpaceType->choice.common);
+    free(cell->sched_ctrlSIB1->search_space[i].searchSpaceType);
+  }
+  free(cell->sched_ctrlSIB1->coreset.frequencyDomainResources.buf);
+  free(cell->sched_ctrlSIB1->coreset.cce_REG_MappingType.choice.interleaved);
+  free(cell->sched_ctrlSIB1);
 }
 
 static int config_sched_ctrlSIB1(nr_cell_sched_t *cell)
@@ -996,6 +1031,50 @@ static void init_ul_tda_info(const NR_PUSCH_TimeDomainResourceAllocationList_t *
   }
 }
 
+// 6.3.1.1.2 of 38.212
+static int estimate_max_num_csi_bits(const NR_ServingCellConfigCommon_t *scc, const nr_mac_config_t *config)
+{
+  // SSB meas bits
+  uint64_t ssb_bitmap = get_ssb_bitmap(scc);
+  uint32_t num_ssb = count_bits64(ssb_bitmap);
+  int max_rep = config->max_num_rsrp > 0 ? config->max_num_rsrp : 4;
+  int num_rep = min(num_ssb, max_rep);
+  int ssb_bits = 7 + (num_rep - 1) * 4; // Best SSB meas 7 bits / additional diff 4 bits
+  int index_bits = (num_ssb > 1 ? ceil_log2_u32(num_ssb) : 0) * num_rep;  // ceil(log2(num_ssb))
+  int csi_bits = 0;
+  if (config->do_CSIRS) {
+    // CSI meas bits
+    // TODO assuming CQI-RI-PMI only and wideband CQI only
+    int conf_layers = config->maxMIMO_layers;
+    int layers = conf_layers > 0 ? min(NR_MAX_SUPPORTED_DL_LAYERS, conf_layers) : NR_MAX_SUPPORTED_DL_LAYERS;
+    int cqi_bits = layers > 4 ? 8 : 4;
+    int ri_bits = layers > 1 ? ceil_log2_u32(layers) : 0; // ceil(log2(layers))
+    int pmi_bits = 2;
+    int num_ant_ports = config->pdsch_AntennaPorts.N1 * config->pdsch_AntennaPorts.N2 * config->pdsch_AntennaPorts.XP;
+    if (num_ant_ports > 2) {
+      // TODO assuming codebookMode 1
+      int o1 = config->pdsch_AntennaPorts.N1 > 1 ? 4 : 1;
+      int bits_i11 = ceil_log2_u32(o1 * config->pdsch_AntennaPorts.N1);
+      int o2 = config->pdsch_AntennaPorts.N2 > 1 ? 4 : 1;
+      int bits_i12 = ceil_log2_u32(o2 * config->pdsch_AntennaPorts.N2);
+      int bits_i13 = num_ant_ports > 4 ? 2 : 1;
+      int bits_i2 = num_ant_ports < 4 ? 2 : 1;
+      pmi_bits = bits_i11 + bits_i12 + bits_i13 + bits_i2;
+    }
+    csi_bits = pmi_bits + ri_bits + cqi_bits;
+  }
+  return max(csi_bits, ssb_bits + index_bits);
+}
+
+void free_ul_vrb_map(nr_cell_sched_t *cell)
+{
+  int num_beams = 1;
+  if (cell->beam_info.config.bf_method != BF_METHOD_STRAIGHT_WIRE)
+    num_beams = cell->beam_info.config.beams_per_period;
+  for (int i = 0; i < num_beams; i++)
+    free(cell->common_channels.vrb_map_UL[i]);
+}
+
 void nr_mac_cell_config_scc(nr_cell_sched_t *cell, NR_ServingCellConfigCommon_t *scc, const nr_mac_config_t *config)
 {
   DevAssert(scc != NULL);
@@ -1010,7 +1089,6 @@ void nr_mac_cell_config_scc(nr_cell_sched_t *cell, NR_ServingCellConfigCommon_t 
   cell->common_channels.mib = get_new_MIB_NR(scc);
   cell->first_MIB = true;
   cell->ul_next = (fsn_t) {.f = UINT16_MAX, .mu = *scc->ssbSubcarrierSpacing};
-
   const int NTN_gNB_Koffset = get_NTN_Koffset(scc);
   const int n = get_slots_per_frame_from_scs(*scc->ssbSubcarrierSpacing);
   int size = n << ceil_log2_u32((NTN_gNB_Koffset + 13) / n + 1); // 13 is upper limit for max_fb_time
@@ -1034,8 +1112,7 @@ void nr_mac_cell_config_scc(nr_cell_sched_t *cell, NR_ServingCellConfigCommon_t 
     num_beams = cell->beam_info.config.beams_per_period;
   for (int i = 0; i < num_beams; i++) {
     cell->common_channels.vrb_map_UL[i] = calloc(size * MAX_BWP_SIZE, sizeof(uint16_t));
-    AssertFatal(cell->common_channels.vrb_map_UL[i],
-                "could not allocate memory for cell->common_channels.vrb_map_UL[%d]\n", i);
+    AssertFatal(cell->common_channels.vrb_map_UL[i], "could not allocate memory for cell->common_channels.vrb_map_UL[%d]\n", i);
   }
 
   cell->UL_tti_req_ahead_size = size;
@@ -1048,6 +1125,35 @@ void nr_mac_cell_config_scc(nr_cell_sched_t *cell, NR_ServingCellConfigCommon_t 
   if (cell->radio_config.do_SRS == PERIODIC_SRS)
     cell->periodic_srs_config = create_period_structure(cell, SRS);
   fill_beam_index_list(scc, config, cell);
+  int max_csi_bits = estimate_max_num_csi_bits(scc, config);
+  int scs = *scc->ssbSubcarrierSpacing;
+  int bwp_size = NRRIV2BW(scc->uplinkConfigCommon->initialUplinkBWP->genericParameters.locationAndBandwidth, MAX_BWP_SIZE);
+  cell->pucch_res_bwp[0] = configure_pucch_radio_resources(&cell->frame_structure, bwp_size, scs, max_csi_bits);
+  LOG_I(NR_MAC,
+        "BWP 0 PUCCH resource configuration: HARQ res %d HARQ res PRBs %d Periodic res %d Perioidc res PRBs %d periodicity %d\n",
+        cell->pucch_res_bwp[0].nb_harq_res,
+        cell->pucch_res_bwp[0].nb_prb_harq_res,
+        cell->pucch_res_bwp[0].nb_periodic_res,
+        cell->pucch_res_bwp[0].nb_prb_periodic_res,
+        cell->pucch_res_bwp[0].periodicity);
+  for (int i = 0; i < config->num_additional_bwps; i++) {
+    bwp_size = NRRIV2BW(config->bwp_config[i].location_and_bw, MAX_BWP_SIZE);
+    int j = config->bwp_config[i].id;
+    cell->pucch_res_bwp[j] = configure_pucch_radio_resources(&cell->frame_structure, bwp_size, scs, max_csi_bits);
+    LOG_I(NR_MAC,
+          "BWP %d PUCCH resource configuration: HARQ res %d HARQ res PRBs %d Periodic res %d Perioidc res PRBs %d periodicity %d\n",
+          j,
+          cell->pucch_res_bwp[j].nb_harq_res,
+          cell->pucch_res_bwp[j].nb_prb_harq_res,
+          cell->pucch_res_bwp[j].nb_periodic_res,
+          cell->pucch_res_bwp[j].nb_prb_periodic_res,
+          cell->pucch_res_bwp[j].periodicity);
+  }
+
+  if (!IS_SA_MODE(get_softmodem_params())) {
+    bwp_size = scc->uplinkConfigCommon->frequencyInfoUL->scs_SpecificCarrierList.list.array[0]->carrierBandwidth;
+    cell->pucch_res_bwp[1] = configure_pucch_radio_resources(&cell->frame_structure, bwp_size, scs, max_csi_bits);
+  }
 
   find_SSB_and_RO_available(cell);
 
@@ -1062,7 +1168,7 @@ void nr_mac_cell_config_scc(nr_cell_sched_t *cell, NR_ServingCellConfigCommon_t 
                        scc->tdd_UL_DL_ConfigurationCommon,
                        csi_symbols_in_slot(scc),
                        num_symb_cset);
-  nr_rrc_config_ul_tda(scc, rc->minRXTXTIME, rc->do_SRS);
+  nr_rrc_config_ul_tda(scc, rc->min_k2, rc->do_SRS);
   seq_arr_init(&cell->ul_tda, sizeof(NR_tda_info_t));
   init_ul_tda_info(scc->uplinkConfigCommon->initialUplinkBWP->pusch_ConfigCommon->choice.setup->pusch_TimeDomainAllocationList, &cell->ul_tda);
 
@@ -1193,7 +1299,6 @@ static void nr_update_sib19_cell(nr_cell_sched_t *cell, const gnb_sat_position_u
 
   NR_TA_Info_r17_t *sib19_ta_info = scc->ext2->ntn_Config_r17->ta_Info_r17;
 
-  // SIB19 provides Round trip delay on feeder link (between gNB and SAT).
   sib19_ta_info->ta_Common_r17 = sat_position->delay;
 
   if (sat_position->drift) {
@@ -1210,31 +1315,70 @@ static void nr_update_sib19_cell(nr_cell_sched_t *cell, const gnb_sat_position_u
   } else
     free_and_zero(sib19_ta_info->ta_CommonDriftVariant_r17);
 
-  // Currently PositionVelocity is supported and not yet the OrbitalParams
   if (!scc->ext2->ntn_Config_r17->ephemerisInfo_r17) {
     scc->ext2->ntn_Config_r17->ephemerisInfo_r17 = calloc(1, sizeof(*scc->ext2->ntn_Config_r17->ephemerisInfo_r17));
     scc->ext2->ntn_Config_r17->ephemerisInfo_r17->present = NR_EphemerisInfo_r17_PR_NOTHING;
   }
-  if (scc->ext2->ntn_Config_r17->ephemerisInfo_r17->present == NR_EphemerisInfo_r17_PR_orbital_r17) {
-    ASN_STRUCT_FREE(asn_DEF_NR_Orbital_r17, scc->ext2->ntn_Config_r17->ephemerisInfo_r17->choice.orbital_r17);
-    scc->ext2->ntn_Config_r17->ephemerisInfo_r17->choice.orbital_r17 = NULL;
-    scc->ext2->ntn_Config_r17->ephemerisInfo_r17->present = NR_EphemerisInfo_r17_PR_NOTHING;
+
+  if (sat_position->use_orbital) {
+    if (scc->ext2->ntn_Config_r17->ephemerisInfo_r17->present != NR_EphemerisInfo_r17_PR_orbital_r17) {
+      if (scc->ext2->ntn_Config_r17->ephemerisInfo_r17->present == NR_EphemerisInfo_r17_PR_positionVelocity_r17)
+        free_and_zero(scc->ext2->ntn_Config_r17->ephemerisInfo_r17->choice.positionVelocity_r17);
+      scc->ext2->ntn_Config_r17->ephemerisInfo_r17->choice.orbital_r17 =
+          calloc(1, sizeof(*scc->ext2->ntn_Config_r17->ephemerisInfo_r17->choice.orbital_r17));
+      scc->ext2->ntn_Config_r17->ephemerisInfo_r17->present = NR_EphemerisInfo_r17_PR_orbital_r17;
+    }
+
+    NR_Orbital_r17_t *sib19_Orbital = scc->ext2->ntn_Config_r17->ephemerisInfo_r17->choice.orbital_r17;
+
+    long raw_sma = (long)((sat_position->semi_major_axis - 6500000.0) / 4.249e-3);
+    long raw_ecc = (long)(sat_position->eccentricity / 1.431e-8);
+    long raw_per = (long)(sat_position->periapsis / 2.341e-8);
+    long raw_lon = (long)(sat_position->longitude / 2.341e-8);
+    long raw_inc = (long)(sat_position->inclination / 2.341e-8);
+    long raw_ma = (long)(sat_position->mean_anomaly / 2.341e-8);
+
+    LOG_D(NR_MAC,
+          "orbital raw: sma=%ld ecc=%ld per=%ld lon=%ld inc=%ld M=%ld\n",
+          raw_sma,
+          raw_ecc,
+          raw_per,
+          raw_lon,
+          raw_inc,
+          raw_ma);
+
+	// Normalize mean anomaly to [0, 2*pi) before fixed-point scaling into
+	// the unsigned ASN.1 field
+    double mean_anomaly = sat_position->mean_anomaly;
+    mean_anomaly = fmod(mean_anomaly, 2.0 * M_PI);
+    if (mean_anomaly < 0)
+      mean_anomaly += 2.0 * M_PI;
+
+    asn_long2INTEGER(&sib19_Orbital->semiMajorAxis_r17, raw_sma);
+    sib19_Orbital->eccentricity_r17 = raw_ecc;
+    sib19_Orbital->periapsis_r17 = raw_per;
+    sib19_Orbital->longitude_r17 = raw_lon;
+    sib19_Orbital->inclination_r17 = raw_inc;
+    sib19_Orbital->meanAnomaly_r17 = (long)(mean_anomaly / 2.341e-8);
+    // sib19_Orbital->meanAnomaly_r17   = raw_ma;
+  } else {
+    if (scc->ext2->ntn_Config_r17->ephemerisInfo_r17->present != NR_EphemerisInfo_r17_PR_positionVelocity_r17) {
+      if (scc->ext2->ntn_Config_r17->ephemerisInfo_r17->present == NR_EphemerisInfo_r17_PR_orbital_r17)
+        ASN_STRUCT_FREE(asn_DEF_NR_Orbital_r17, scc->ext2->ntn_Config_r17->ephemerisInfo_r17->choice.orbital_r17);
+      scc->ext2->ntn_Config_r17->ephemerisInfo_r17->choice.positionVelocity_r17 =
+          calloc(1, sizeof(*scc->ext2->ntn_Config_r17->ephemerisInfo_r17->choice.positionVelocity_r17));
+      scc->ext2->ntn_Config_r17->ephemerisInfo_r17->present = NR_EphemerisInfo_r17_PR_positionVelocity_r17;
+    }
+    NR_PositionVelocity_r17_t *sib19_PosVel = scc->ext2->ntn_Config_r17->ephemerisInfo_r17->choice.positionVelocity_r17;
+    sib19_PosVel->positionX_r17 = pos->X;
+    sib19_PosVel->positionY_r17 = pos->Y;
+    sib19_PosVel->positionZ_r17 = pos->Z;
+    sib19_PosVel->velocityVX_r17 = vel->X;
+    sib19_PosVel->velocityVY_r17 = vel->Y;
+    sib19_PosVel->velocityVZ_r17 = vel->Z;
   }
-  if (!scc->ext2->ntn_Config_r17->ephemerisInfo_r17->choice.positionVelocity_r17)
-    scc->ext2->ntn_Config_r17->ephemerisInfo_r17->choice.positionVelocity_r17 =
-        calloc(1, sizeof(*scc->ext2->ntn_Config_r17->ephemerisInfo_r17->choice.positionVelocity_r17));
 
-  scc->ext2->ntn_Config_r17->ephemerisInfo_r17->present = NR_EphemerisInfo_r17_PR_positionVelocity_r17;
-  NR_PositionVelocity_r17_t *sib19_PosVel = scc->ext2->ntn_Config_r17->ephemerisInfo_r17->choice.positionVelocity_r17;
-
-  sib19_PosVel->positionX_r17 = pos->X;
-  sib19_PosVel->positionY_r17 = pos->Y;
-  sib19_PosVel->positionZ_r17 = pos->Z;
-  sib19_PosVel->velocityVX_r17 = vel->X;
-  sib19_PosVel->velocityVY_r17 = vel->Y;
-  sib19_PosVel->velocityVZ_r17 = vel->Z;
-
-  NR_SystemInformation_IEs_t *sysInfov17 = calloc(1, sizeof(*sysInfov17)); // for othersibs
+  NR_SystemInformation_IEs_t *sysInfov17 = calloc(1, sizeof(*sysInfov17));
   struct NR_SystemInformation_IEs__sib_TypeAndInfo__Member *type_du = calloc(1, sizeof(*type_du));
   type_du->present = NR_SystemInformation_IEs__sib_TypeAndInfo__Member_PR_sib19_v1700;
   NR_SIB19_r17_t *sib19 = get_SIB19_NR(cc->ServingCellConfigCommon);
@@ -1251,15 +1395,46 @@ bool nr_update_sib19(const gnb_sat_position_update_t *sat_position)
   gNB_MAC_INST *nrmac = RC.nrmac[0];
   AssertFatal(nrmac != NULL, "no MAC instance\n");
 
-  const vector_t *pos = &sat_position->position;
-  const vector_t *vel = &sat_position->velocity;
-
   LOG_D(NR_MAC, "SFN = %d, SubFrame = %d\n", sat_position->sfn, sat_position->subframe);
   LOG_D(NR_MAC, "TA_Common: value %d, %f msec\n", sat_position->delay, sat_position->delay * 4.072e-6);
   LOG_D(NR_MAC, "TA_CommonDrift: value %d, = %f µsec/sec\n", sat_position->drift, sat_position->drift * 0.2e-3);
   LOG_D(NR_MAC, "TA_CommonDriftVariant: value %d, %f µsec/sec^2\n", sat_position->accel, sat_position->accel * 0.2e-4);
-  LOG_D(NR_MAC, "SAT Position: values %d/%d/%d, %.3f/%3f/%3f metres in X/Y/Z\n", pos->X, pos->Y, pos->Z, pos->X * 1.3, pos->Y * 1.3, pos->Z * 1.3);
-  LOG_D(NR_MAC, "SAT Velocity: values %d/%d/%d, %.3f/%3f/%3f m/s in X/Y/Z\n", vel->X, vel->Y, vel->Z, vel->X * 0.06, vel->Y * 0.06, vel->Z * 0.06);
+
+  if (sat_position->use_orbital) {
+    LOG_D(NR_MAC,
+          "SAT Orbital parameters:\n"
+          "  Semi major axis: %.6f\n"
+          "  Eccentricity:	%.6f\n"
+          "  Periapsis:		%.6f\n"
+          "  Longitude:		%.6f\n"
+          "  Inclination: 	%.6f\n"
+          "  Mean anomaly:	%.6f\n",
+          sat_position->semi_major_axis,
+          sat_position->eccentricity,
+          sat_position->periapsis,
+          sat_position->longitude,
+          sat_position->inclination,
+          sat_position->mean_anomaly);
+  } else {
+    const vector_t *pos = &sat_position->position;
+    const vector_t *vel = &sat_position->velocity;
+    LOG_D(NR_MAC,
+          "SAT Position: values %d/%d/%d, %.3f/%3f/%3f metres in X/Y/Z\n",
+          pos->X,
+          pos->Y,
+          pos->Z,
+          pos->X * 1.3,
+          pos->Y * 1.3,
+          pos->Z * 1.3);
+    LOG_D(NR_MAC,
+          "SAT Velocity: values %d/%d/%d, %.3f/%3f/%3f m/s in X/Y/Z\n",
+          vel->X,
+          vel->Y,
+          vel->Z,
+          vel->X * 0.06,
+          vel->Y * 0.06,
+          vel->Z * 0.06);
+  }
 
   NR_SCHED_LOCK(&nrmac->sched_lock);
   bool updated = false;

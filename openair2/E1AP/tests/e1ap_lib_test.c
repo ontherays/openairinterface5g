@@ -17,13 +17,6 @@
 #include "common/utils/assertions.h"
 #include "openair1/SIMULATION/TOOLS/sim.h"
 
-void exit_function(const char *file, const char *function, const int line, const char *s, const int assert)
-{
-  UNUSED(assert);
-  printf("detected error at %s:%d:%s: %s\n", file, line, function, s);
-  abort();
-}
-
 static E1AP_E1AP_PDU_t *e1ap_encode_decode(const E1AP_E1AP_PDU_t *enc_pdu)
 {
   // xer_fprint(stdout, &asn_DEF_E1AP_E1AP_PDU, enc_pdu);
@@ -255,13 +248,20 @@ static void test_bearer_context_setup_response(void)
   orig.pduSession[0].tl_info = create_up_tl_info(0x2345);
   orig.pduSession[0].DRBnGRanList[0].id = 1;
   orig.pduSession[0].DRBnGRanList[0].qosFlows[0].qfi = 1;
+  orig.pduSession[0].DRBnGRanList[0].numUpParam = 3;
   orig.pduSession[0].DRBnGRanList[0].UpParamList[0].tl_info = create_up_tl_info(0x2345);
+  orig.pduSession[0].DRBnGRanList[0].UpParamList[0].cell_group_id = MCG;
+  orig.pduSession[0].DRBnGRanList[0].UpParamList[1].tl_info = create_up_tl_info(0x3456);
+  orig.pduSession[0].DRBnGRanList[0].UpParamList[1].cell_group_id = SCG;
+  orig.pduSession[0].DRBnGRanList[0].UpParamList[2].tl_info = create_up_tl_info(0x4567);
+  orig.pduSession[0].DRBnGRanList[0].UpParamList[2].cell_group_id = MCG;
 
   orig.pduSession[1] = pdu_session_setup_resp_template(2);
   orig.pduSession[1].tl_info = create_up_tl_info(0x9999);
   orig.pduSession[1].DRBnGRanList[0].id = 2;
   orig.pduSession[1].DRBnGRanList[0].qosFlows[0].qfi = 2;
   orig.pduSession[1].DRBnGRanList[0].UpParamList[0].tl_info = orig.pduSession[1].tl_info;
+  orig.pduSession[1].DRBnGRanList[0].UpParamList[0].cell_group_id = MCG;
   // E1AP encode the original message
   E1AP_E1AP_PDU_t *enc = encode_E1_bearer_context_setup_response(&orig);
 
@@ -318,7 +318,7 @@ static void test_bearer_context_setup_failure(void)
 
   // Decode the encoded message
   e1ap_bearer_context_setup_failure_t decoded = {0};
-  bool ret = decode_E1_bearer_context_setup_failure(&decoded, dec);
+  bool ret = decode_E1_bearer_context_setup_failure(dec, &decoded);
   AssertFatal(ret, "decode_E1_bearer_context_setup_failure failed");
 
   // Free the E1AP decoded message
@@ -360,7 +360,7 @@ static void test_bearer_context_release_command(void)
 
   // Decode the encoded message
   e1ap_bearer_release_cmd_t decoded = {0};
-  AssertFatal(decode_e1_bearer_context_release_command(&decoded, dec), "decode_e1_bearer_context_release_command failed");
+  AssertFatal(decode_e1_bearer_context_release_command(dec, &decoded), "decode_e1_bearer_context_release_command failed");
 
   // Free the E1AP decoded message
   e1ap_msg_free(dec);
@@ -378,6 +378,65 @@ static void test_bearer_context_release_command(void)
   // Cleanup
   free_e1_bearer_context_release_command(&orig);
   free_e1_bearer_context_release_command(&cp);
+}
+
+/** @brief Test E1AP Bearer Context Inactivity Notification encoding/decoding */
+static void test_bearer_context_inactivity_notification(void)
+{
+  e1ap_pdu_session_activity_item_t items[] = {
+      {
+          .sessionId = 5,
+          .active = false,
+      },
+  };
+  e1ap_bearer_context_inactivity_notification_t orig = {
+      .gNB_cu_cp_ue_id = 0x1234,
+      .gNB_cu_up_ue_id = 0x5678,
+      .numPDUSessionActivity = 1,
+      .pduSessionActivity = items,
+  };
+
+  E1AP_E1AP_PDU_t *enc = encode_e1_bearer_context_inactivity_notification(&orig);
+  E1AP_E1AP_PDU_t *dec = e1ap_encode_decode(enc);
+  e1ap_msg_free(enc);
+
+  e1ap_bearer_context_inactivity_notification_t decoded = {0};
+  AssertFatal(decode_e1_bearer_context_inactivity_notification(dec, &decoded),
+              "decode_e1_bearer_context_inactivity_notification failed");
+  e1ap_msg_free(dec);
+
+  AssertFatal(eq_bearer_context_inactivity_notification(&orig, &decoded),
+              "eq_bearer_context_inactivity_notification: decoded message does not match original");
+  free_e1_bearer_context_inactivity_notification(&decoded);
+
+  e1ap_bearer_context_inactivity_notification_t cp = cp_bearer_context_inactivity_notification(&orig);
+  AssertFatal(eq_bearer_context_inactivity_notification(&orig, &cp),
+              "eq_bearer_context_inactivity_notification(): copied message doesn't match\n");
+  free_e1_bearer_context_inactivity_notification(&cp);
+}
+
+/** @brief Test E1AP DL Data Notification encoding/decoding (TS 38.463 8.3.7) */
+static void test_dl_data_notification(void)
+{
+  e1ap_dl_data_notification_t orig = {
+      .gNB_cu_cp_ue_id = 0x1234,
+      .gNB_cu_up_ue_id = 0x5678,
+  };
+
+  E1AP_E1AP_PDU_t *enc = encode_e1_dl_data_notification(&orig);
+  E1AP_E1AP_PDU_t *dec = e1ap_encode_decode(enc);
+  e1ap_msg_free(enc);
+
+  e1ap_dl_data_notification_t decoded = {0};
+  AssertFatal(decode_e1_dl_data_notification(dec, &decoded), "decode_e1_dl_data_notification failed");
+  e1ap_msg_free(dec);
+
+  AssertFatal(eq_e1_dl_data_notification(&orig, &decoded), "eq_e1_dl_data_notification: decoded message does not match original");
+  free_e1_dl_data_notification(&decoded);
+
+  e1ap_dl_data_notification_t cp = cp_e1_dl_data_notification(&orig);
+  AssertFatal(eq_e1_dl_data_notification(&orig, &cp), "eq_e1_dl_data_notification(): copied message doesn't match\n");
+  free_e1_dl_data_notification(&cp);
 }
 
 /** @brief Test E1AP Bearer Context Release Complete encoding/decoding */
@@ -399,7 +458,7 @@ static void test_bearer_context_release_complete(void)
 
   // Decode the encoded message
   e1ap_bearer_release_cplt_t decoded = {0};
-  AssertFatal(decode_e1_bearer_context_release_complete(&decoded, dec), "decode_e1_bearer_context_release_complete failed");
+  AssertFatal(decode_e1_bearer_context_release_complete(dec, &decoded), "decode_e1_bearer_context_release_complete failed");
 
   // Free the E1AP decoded message
   e1ap_msg_free(dec);
@@ -510,10 +569,13 @@ static void test_e1_cuup_setup_failure(void)
   *orig.crit_diag->triggering_msg = TRIGGERING_MSG_SUCCESSFUL_OUTCOME;
   orig.crit_diag->procedure_criticality = malloc_or_fail(sizeof(*orig.crit_diag->procedure_criticality));
   *orig.crit_diag->procedure_criticality = CRITICALITY_IGNORE;
-  orig.crit_diag->num_errors = 1;
+  orig.crit_diag->num_errors = 2;
   orig.crit_diag->errors[0].ie_id = 66;
   orig.crit_diag->errors[0].error_type = ERROR_TYPE_MISSING;
   orig.crit_diag->errors[0].criticality = CRITICALITY_IGNORE;
+  orig.crit_diag->errors[1].ie_id = 67;
+  orig.crit_diag->errors[1].error_type = ERROR_TYPE_NOT_UNDERSTOOD;
+  orig.crit_diag->errors[1].criticality = CRITICALITY_REJECT;
 
   E1AP_E1AP_PDU_t *encoded = encode_e1ap_cuup_setup_failure(&orig);
   E1AP_E1AP_PDU_t *decoded_msg = e1ap_encode_decode(encoded);
@@ -575,7 +637,12 @@ static void test_bearer_context_modification_request(void)
   drb_to_mod.pdcp_sn_status_requested = true;
   *drb_to_mod.pdcp_config = dummy_pdcp_config;
   *drb_to_mod.pdcp_status = dummy_pdcp_status;
+  drb_to_mod.numQosFlowsMod = 2;
   drb_to_mod.qosFlows[0] = dummy_qos_flows;
+  drb_to_mod.qosFlows[1] = dummy_qos_flows;
+  drb_to_mod.qosFlows[1].qfi = 10;
+  drb_to_mod.qosFlows[1].qos_params.qos_characteristics.non_dynamic.fiveqi = 10;
+  drb_to_mod.pdcp_count_reset = true;
 
   DRB_nGRAN_to_mod_t drb_to_mod_2 = drb_to_mod_template(2);
   *drb_to_mod_2.pdcp_config = dummy_pdcp_config;
@@ -624,8 +691,14 @@ static void test_bearer_context_modification_request(void)
   pdusession_setup_item_2.UP_TL_information.tlAddress = 167772162;
   pdusession_setup_item_2.DRBnGRanList[0] = drb_to_setup_2;
 
-  pdu_session_to_remove_t pdu_session_to_remove = pdu_session_rem_template(5);
-  pdu_session_to_remove_t pdu_session_to_remove_2 = pdu_session_rem_template(6);
+  pdu_session_to_remove_t pdu_session_to_remove = {
+      .sessionId = 5,
+      .cause = {.type = E1AP_CAUSE_RADIO_NETWORK, .value = E1AP_RADIO_CAUSE_NORMAL_RELEASE},
+  };
+  pdu_session_to_remove_t pdu_session_to_remove_2 = {
+      .sessionId = 6,
+      .cause = {.type = E1AP_CAUSE_TRANSPORT, .value = E1AP_TRANSPORT_CAUSE_RESOURCE_UNAVAILABLE},
+  };
 
   // Initialize the Bearer Context Modification Request
   e1ap_bearer_mod_req_t orig = {
@@ -747,6 +820,9 @@ static void test_bearer_context_modification_response(void)
 
   DRB_nGRAN_modified_t drb_mod = drb_modified_template(1);
   drb_mod.qosFlows[0].qfi = 1;
+  drb_mod.numQosFlowFailed = 1;
+  drb_mod.qosFlowsFailed[0].qfi = 7;
+  drb_mod.qosFlowsFailed[0].cause = dummy_cause;
   *drb_mod.pdcp_status = dummy_pdcp_status;
 
   DRB_nGRAN_modified_t drb_mod_2 = drb_modified_template(2);
@@ -754,6 +830,11 @@ static void test_bearer_context_modification_response(void)
   *drb_mod_2.pdcp_status = dummy_pdcp_status;
 
   DRB_nGRAN_setup_t setup = drb_setup_in_mod_resp_template(1);
+  setup.numUpParam = 2;
+  setup.UpParamList[0].cell_group_id = MCG;
+  setup.UpParamList[0].tl_info = create_up_tl_info(0x2345);
+  setup.UpParamList[1].cell_group_id = SCG;
+  setup.UpParamList[1].tl_info = create_up_tl_info(0x3456);
   setup.qosFlows[0].qfi = 1;
   setup.qosFlowsFailed[0].qfi = 9;
   setup.qosFlowsFailed[0].cause = dummy_cause;
@@ -803,7 +884,7 @@ static void test_bearer_context_modification_response(void)
 
   // Decode the message into a new struct
   e1ap_bearer_modif_resp_t decoded = {0};
-  bool ret = decode_E1_bearer_context_mod_response(&decoded, dec);
+  bool ret = decode_E1_bearer_context_mod_response(dec, &decoded);
   AssertFatal(ret, "decode_E1_bearer_context_mod_response(): could not decode message\n");
 
   // Free the decoded E1AP message
@@ -879,7 +960,7 @@ static void test_bearer_context_modification_response_fail(void)
 
   // Decode into a new struct
   e1ap_bearer_modif_resp_t decoded = {0};
-  bool ret = decode_E1_bearer_context_mod_response(&decoded, dec);
+  bool ret = decode_E1_bearer_context_mod_response(dec, &decoded);
   AssertFatal(ret, "decode_E1_bearer_context_mod_response(): could not decode failed DRB setup+mod case\n");
 
   // Free the decoded E1AP message
@@ -916,7 +997,7 @@ static void test_bearer_context_modification_failure(void)
 
   // Decode into a new struct
   e1ap_bearer_context_mod_failure_t decoded = {0};
-  AssertFatal(decode_E1_bearer_context_mod_failure(&decoded, dec),
+  AssertFatal(decode_E1_bearer_context_mod_failure(dec, &decoded),
               "decode_E1_bearer_context_mod_failure(): could not decode message\n");
 
   // Free the decoded PDU
@@ -995,7 +1076,7 @@ static void test_bearer_context_modification_confirm(void)
   e1ap_msg_free(enc);
 
   e1ap_bearer_mod_confirm_t decoded = {0};
-  AssertFatal(decode_E1_bearer_context_mod_confirm(&decoded, dec),
+  AssertFatal(decode_E1_bearer_context_mod_confirm(dec, &decoded),
               "decode_E1_bearer_context_mod_confirm(): could not decode message\n");
   e1ap_msg_free(dec);
 
@@ -1028,5 +1109,9 @@ int main()
   // Bearer Context Release
   test_bearer_context_release_command();
   test_bearer_context_release_complete();
+  // Bearer Context Inactivity Notification
+  test_bearer_context_inactivity_notification();
+  // DL Data Notification
+  test_dl_data_notification();
   return 0;
 }

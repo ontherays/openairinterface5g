@@ -22,6 +22,7 @@
 #include "common/utils/ds/byte_array.h"
 #include "common/utils/ds/spsc_q.h"
 #include "common/utils/ds/hashtable.h"
+#include "common/utils/ds/id_list.h"
 #include "openair2/LAYER2/nr_rlc/nr_rlc_configuration.h"
 #include "openair2/LAYER2/NR_MAC_gNB/nr_pos_ue_context.h"
 
@@ -64,7 +65,6 @@
 #include "NR_TAG.h"
 
 /* Defs */
-#define MAX_NUM_BWP 5
 #define MAX_NUM_CORESET 12
 /*!\brief Maximum number of random access process */
 #define NR_NB_RA_PROC_MAX 16 // set to 16 for multiple CFRA at the same time
@@ -73,15 +73,6 @@
 #define NR_MAX_SIB_LENGTH 2976 // 3GPP TS 38.331 section 5.2.1
 
 uint8_t nr_get_rv(int rel_round);
-
-/*! \brief NR_list_t is a "list" (of users, HARQ processes, slices, ...).
- * Especially useful in the scheduler and to keep "classes" of users. */
-typedef struct {
-  int head;
-  int *next;
-  int tail;
-  int len;
-} NR_list_t;
 
 typedef enum {
   nrRA_gNB_IDLE,
@@ -128,6 +119,7 @@ typedef struct nr_mac_timers {
   int sr_ProhibitTimer_v1700;
   int t300;
   int t301;
+  int t304;
   int t310;
   int n310;
   int t311;
@@ -228,7 +220,8 @@ typedef struct {
 typedef struct nr_mac_config_s {
   nr_pdsch_AntennaPorts_t pdsch_AntennaPorts;
   int pusch_AntennaPorts;
-  int minRXTXTIME;
+  int min_k1;
+  int min_k2;
   int do_CSIRS;
   nr_srs_type_t do_SRS;
   int do_TCI;
@@ -249,7 +242,7 @@ typedef struct nr_mac_config_s {
   // BWP information
   int num_additional_bwps;
   int first_active_bwp;
-  nr_bwp_config_t bwp_config[4];
+  nr_bwp_config_t bwp_config[NR_MAX_NUM_BWP];
   /// beam IDs statically allocated to SSB/PRACH, one per transmitted SSB
   int num_ssb_beams;
   int32_t *ssb_beams;
@@ -463,6 +456,7 @@ typedef struct NR_sched_pucch {
   uint8_t dai_c;
   uint8_t timing_indicator;
   uint8_t resource_indicator;
+  int resource_id;
   int r_pucch;
   int prb_start;
   int second_hop_prb;
@@ -615,7 +609,7 @@ struct CRI_RI_LI_PMI_CQI {
   uint8_t cri;
   uint8_t ri;
   uint8_t li;
-  uint8_t pmi_x1;
+  uint16_t pmi_x1;
   uint8_t pmi_x2;
   uint8_t wb_cqi_1tb;
   uint8_t wb_cqi_2tb;
@@ -758,36 +752,37 @@ typedef struct {
   bool ta_apply;
   int pusch_consecutive_dtx_cnt;
   int pucch_consecutive_dtx_cnt;
-  bool ul_failure;
-  int ul_failure_timer;
+  bool link_failure;
+  int link_failure_timer;
+  int rlc_max_retx_cnt;  // count of RLC max RETX events, triggers release at threshold
   int release_timer;
   CSI_report_t CSI_report;
-  /// number of SR received for this UE since the last UL grant
+  /// Pending UL grant requests: incremented for a received SR and set to at least one for C-RNTI recovery
   uint8_t sr_cnt;
   beam_hysteresis_t beam_hysteresis;
   /// information about every HARQ process
   NR_UE_harq_t harq_processes[NR_MAX_HARQ_PROCESSES];
   /// HARQ processes that are free
-  NR_list_t available_dl_harq;
+  id_list_t available_dl_harq;
   /// HARQ processes that await feedback
-  NR_list_t feedback_dl_harq;
+  id_list_t feedback_dl_harq;
   /// HARQ processes that await retransmission
-  NR_list_t retrans_dl_harq;
+  id_list_t retrans_dl_harq;
   /// information about every UL HARQ process
   NR_UE_ul_harq_t ul_harq_processes[NR_MAX_HARQ_PROCESSES];
   /// UL HARQ processes that are free
-  NR_list_t available_ul_harq;
+  id_list_t available_ul_harq;
   /// UL HARQ processes that await feedback
-  NR_list_t feedback_ul_harq;
+  id_list_t feedback_ul_harq;
   /// UL HARQ processes that await retransmission
-  NR_list_t retrans_ul_harq;
+  id_list_t retrans_ul_harq;
   NR_UE_mac_ce_ctrl_t UE_mac_ce_ctrl; // MAC CE related information
 
   /// Timer for RRC processing procedures and transmission activity
   NR_timer_t transm_interrupt;
   NR_timer_t tci_beam_switch;
 
-  /// Timer for timeout before UE is set to UL failure (e.g.,
+  /// Timer for timeout before UE is set to link failure (e.g.,
   /// "TransmissionActionIndicator" handling
   NR_timer_t transm_timeout;
 
@@ -804,21 +799,6 @@ typedef struct {
   nr_power_control_t pusch_pc;
   nr_power_control_t pucch_pc;
 } NR_UE_sched_ctrl_t;
-
-typedef struct NR_mac_dir_stats {
-  uint64_t lc_bytes[64];
-  uint64_t rounds[8];
-  uint64_t errors;
-  uint64_t total_bytes;
-  uint32_t current_bytes;
-  uint64_t total_sdu_bytes;
-  uint32_t total_rbs;
-  uint32_t total_rbs_retx;
-  uint32_t num_mac_sdu;
-  uint32_t current_rbs;
-  uint64_t prev_sdu_bytes;
-  frame_t last_goodput_frame;
-} NR_mac_dir_stats_t;
 
 typedef struct NR_mac_stats {
   NR_mac_dir_stats_t dl;
@@ -1184,7 +1164,7 @@ struct nr_ul_candidate {
   int alloc_cce_index;
   int alloc_aggregation_level;
   NR_sched_pdcch_t alloc_sched_pdcch;
-  /// number of SR received since the last UL grant, used as scheduling priority
+  /// Pending UL grant requests, used as scheduling priority
   uint8_t sr_cnt;
 };
 
@@ -1285,6 +1265,15 @@ typedef struct NR_du_stats {
   uint32_t ss_rsrp_ssb_dist[NR_KPM_NB_SSB][NR_KPM_SS_RSRP_NB_LEVELS];
 } NR_du_stats_t;
 
+typedef struct nr_pucch_radio_res_s {
+  int nb_harq_res;
+  int nb_prb_harq_res;
+  int nb_periodic_res;
+  int nb_prb_periodic_res;
+  int periodicity;
+  int max_served_ues;
+} nr_pucch_radio_res_t;
+
 typedef struct {
   NR_UE_info_t **list;
   int max_period; // common multiple of periodicities sharing the table
@@ -1379,6 +1368,7 @@ typedef struct nr_cell_sched_s {
   /// Per-cell KPI statistics
   NR_du_stats_t du_stats;
   uint64_t num_scheduled_prach_rx;
+  nr_pucch_radio_res_t pucch_res_bwp[NR_MAX_NUM_BWP + 1]; // including initial BWP
 
   // Per-cell MAC function execution performance profiler
   /// processing time of gNB scheduler
@@ -1401,6 +1391,28 @@ typedef struct nr_cell_sched_s {
   time_stats_t rx_ulsch_sdu;
 } nr_cell_sched_t;
 
+#define NR_MAC_MAX_PRS_RESOURCES 64
+
+typedef struct nr_mac_prs_resource_s {
+  uint16_t sequence_id;
+  uint8_t re_offset;
+  uint16_t slot_offset;
+  uint8_t symbol_start;
+  uint8_t num_symbols;
+} nr_mac_prs_resource_t;
+
+typedef struct nr_mac_prs_config_s {
+  uint32_t period;
+  uint32_t offset;
+  uint16_t num_rb;
+  uint16_t rb_offset;
+  uint8_t comb_size;
+  uint8_t repetition;
+  uint8_t time_gap;
+  uint8_t num_prs_resources;
+  nr_mac_prs_resource_t resource[NR_MAC_MAX_PRS_RESOURCES];
+} nr_mac_prs_config_t;
+
 /*! \brief top level gNB MAC structure */
 typedef struct gNB_MAC_INST_s {
   /// F1-C/U network configuration (addresses and ports)
@@ -1414,6 +1426,7 @@ typedef struct gNB_MAC_INST_s {
   /// Pointer to IF module instance for PHY
   NR_IF_Module_t                  *if_inst;
   pthread_t                       stats_thread;
+  volatile bool stats_thread_exit;
 
   /// Per-cell scheduling contexts (one entry per configured cell, indexed by phy_id)
   seq_arr_t cells;
@@ -1458,6 +1471,7 @@ typedef struct gNB_MAC_INST_s {
   seq_arr_t pos_act_ue_arr;
   positioning_measurement_info_t pos_meas_info;
   positioning_config_t *positioning_config;
+  nr_mac_prs_config_t *prs_config;
 } gNB_MAC_INST;
 
 #endif /*__LAYER2_NR_MAC_GNB_H__ */

@@ -15,16 +15,18 @@ extern "C" {
 #include "log.h"
 #include "common/config/config_userapi.h"
 
-// OAI Linkage Satisfiers
-void exit_function(const char *file, const char *function, const int line, const char *s, const int assertflag)
-{
-  fprintf(stderr, "Error at %s:%s:%d - %s\n", file, function, line, s ? s : "None");
-  exit(1);
-}
 configmodule_interface_t *uniqCfg = NULL;
 }
 
 #define N_RB 2
+
+// The passthrough path rotates with rotate_cpx_vector(), which rounds on aarch64 for a shift of 15
+// (NEON vqrdmlah) while c16mulShift() truncates, so the two can differ by 1 LSB there.
+#ifdef __aarch64__
+static const int rotate_q15_tolerance = 1;
+#else
+static const int rotate_q15_tolerance = 0;
+#endif
 #define N_SC (N_RB * NR_NB_SC_PER_RB)
 
 static void fill_iq(uint32_t *buf, int n_re, int16_t base)
@@ -65,8 +67,8 @@ TEST(oru_beamforming, passthrough_single_stream)
   const c16_t *src = (const c16_t *)iq_buf;
   for (int i = 0; i < NR_NB_SC_PER_RB; i++) {
     c16_t expected = c16mulShift(src[i], rotation, 15);
-    EXPECT_EQ(ant0[i].r, expected.r);
-    EXPECT_EQ(ant0[i].i, expected.i);
+    EXPECT_NEAR(ant0[i].r, expected.r, rotate_q15_tolerance);
+    EXPECT_NEAR(ant0[i].i, expected.i, rotate_q15_tolerance);
   }
   assert_zero(ant0 + NR_NB_SC_PER_RB, NR_NB_SC_PER_RB);
   assert_zero((c16_t *)ant1_buf, N_SC);
@@ -96,10 +98,10 @@ TEST(oru_beamforming, passthrough_multi_stream_placement)
   for (int i = 0; i < NR_NB_SC_PER_RB; i++) {
     c16_t exp_a = c16mulShift(((c16_t *)iq_a)[i], rotation, 15);
     c16_t exp_b = c16mulShift(((c16_t *)iq_b)[i], rotation, 15);
-    EXPECT_EQ(ant0[i].r, exp_a.r);
-    EXPECT_EQ(ant0[i].i, exp_a.i);
-    EXPECT_EQ(ant0[NR_NB_SC_PER_RB + i].r, exp_b.r);
-    EXPECT_EQ(ant0[NR_NB_SC_PER_RB + i].i, exp_b.i);
+    EXPECT_NEAR(ant0[i].r, exp_a.r, rotate_q15_tolerance);
+    EXPECT_NEAR(ant0[i].i, exp_a.i, rotate_q15_tolerance);
+    EXPECT_NEAR(ant0[NR_NB_SC_PER_RB + i].r, exp_b.r, rotate_q15_tolerance);
+    EXPECT_NEAR(ant0[NR_NB_SC_PER_RB + i].i, exp_b.i, rotate_q15_tolerance);
   }
 }
 
@@ -253,8 +255,8 @@ static c16_t conj16(c16_t w)
 }
 
 // UL Rx beamforming: per-antenna FFT output combined into one beam stream in the frequency
-// domain, out[k] = conj(w[0])*X0[k] + conj(w[1])*X1[k], the same saturating multiply-accumulate as
-// the DL codebook path. The inputs are FFT windows (what nr_symbol_fep_ul() produces per antenna).
+// domain, out[k] = w[0]*X0[k] + w[1]*X1[k], the same saturating multiply-accumulate as
+// the DL codebook path. The inputs are FFT windows (what nr_symbol_fep_ul_shifted() produces per antenna).
 TEST(oru_beamforming, ul_combine_two_antennas)
 {
   oru_codebook_t cb = {0};
@@ -271,10 +273,63 @@ TEST(oru_beamforming, ul_combine_two_antennas)
   combine_ul_beam_fd(fft, 2, 0, N_SC, &cb, 0, 0, out);
 
   for (int i = 0; i < N_SC; i++) {
-    c16_t term0 = c16mulShift(((c16_t *)buf0)[i], conj16(cb.w[0][0][0]), 15);
-    c16_t term1 = c16mulShift(((c16_t *)buf1)[i], conj16(cb.w[0][1][0]), 15);
+    c16_t term0 = c16mulShift(((c16_t *)buf0)[i], cb.w[0][0][0], 15);
+    c16_t term1 = c16mulShift(((c16_t *)buf1)[i], cb.w[0][1][0], 15);
     EXPECT_EQ(out[i].r, (int16_t)(term0.r + term1.r));
     EXPECT_EQ(out[i].i, (int16_t)(term0.i + term1.i));
+  }
+}
+
+// mMIMO limits: the last fronthaul stream on every TXRU, in DL and UL. Only that stream has weights.
+TEST(oru_beamforming, codebook_max_antennas_and_streams)
+{
+  const int nb_ant = ORU_CODEBOOK_MAX_NB_TX;
+  const int stream = ORU_CODEBOOK_MAX_STREAMS - 1;
+  static oru_codebook_t cb;
+  memset(&cb, 0, sizeof(cb));
+  cb.nb_fh_streams = ORU_CODEBOOK_MAX_STREAMS;
+  cb.nb_beams = 1;
+  for (int a = 0; a < nb_ant; a++)
+    cb.w[0][a][stream] = (c16_t){.r = (int16_t)(1000 + 100 * a), .i = (int16_t)(-50 * a)};
+
+  // DL: stream onto every TXRU with its weight
+  uint32_t iq_buf[NR_NB_SC_PER_RB];
+  fill_iq(iq_buf, NR_NB_SC_PER_RB, 200);
+  dl_iq_stream_t streams[1] = {{.ant_id = (uint8_t)stream, .beam_id = 0, .start_prb = 0, .num_prb = 1, .iq = iq_buf}};
+  static uint32_t ant_buf[ORU_CODEBOOK_MAX_NB_TX][N_SC];
+  c16_t *txDataF[ORU_CODEBOOK_MAX_NB_TX];
+  for (int a = 0; a < nb_ant; a++)
+    txDataF[a] = (c16_t *)ant_buf[a];
+  const c16_t rotation = {.r = 32767, .i = 0};
+  combine_dl_streams(txDataF, nb_ant, N_SC, streams, 1, &cb, rotation);
+  for (int a = 0; a < nb_ant; a++) {
+    const c16_t w_rot = c16mulShift(cb.w[0][a][stream], rotation, 15);
+    for (int i = 0; i < NR_NB_SC_PER_RB; i++) {
+      const c16_t exp = c16mulShift(((c16_t *)iq_buf)[i], w_rot, 15);
+      EXPECT_EQ(txDataF[a][i].r, exp.r) << "antenna " << a;
+      EXPECT_EQ(txDataF[a][i].i, exp.i) << "antenna " << a;
+    }
+    assert_zero(txDataF[a] + NR_NB_SC_PER_RB, NR_NB_SC_PER_RB);
+  }
+
+  // UL: every antenna combined into the stream with its weight
+  static uint32_t fft_buf[ORU_CODEBOOK_MAX_NB_TX][N_SC];
+  const c16_t *fft[ORU_CODEBOOK_MAX_NB_TX];
+  for (int a = 0; a < nb_ant; a++) {
+    fill_iq(fft_buf[a], N_SC, (int16_t)(a + 1));
+    fft[a] = (c16_t *)fft_buf[a];
+  }
+  c16_t out[N_SC];
+  combine_ul_beam_fd(fft, nb_ant, 0, N_SC, &cb, 0, stream, out);
+  for (int i = 0; i < N_SC; i++) {
+    int r = 0, im = 0;
+    for (int a = 0; a < nb_ant; a++) {
+      const c16_t term = c16mulShift(fft[a][i], cb.w[0][a][stream], 15);
+      r += term.r;
+      im += term.i;
+    }
+    EXPECT_EQ(out[i].r, r);
+    EXPECT_EQ(out[i].i, im);
   }
 }
 
@@ -298,8 +353,8 @@ TEST(oru_beamforming, ul_combine_two_beams)
   combine_ul_beam_fd(fft, 1, 0, N_SC, &cb, 1, 0, out1);
 
   for (int i = 0; i < N_SC; i++) {
-    c16_t exp0 = c16mulShift(((c16_t *)buf)[i], conj16(cb.w[0][0][0]), 15);
-    c16_t exp1 = c16mulShift(((c16_t *)buf)[i], conj16(cb.w[1][0][0]), 15);
+    c16_t exp0 = c16mulShift(((c16_t *)buf)[i], cb.w[0][0][0], 15);
+    c16_t exp1 = c16mulShift(((c16_t *)buf)[i], cb.w[1][0][0], 15);
     EXPECT_EQ(out0[i].r, exp0.r);
     EXPECT_EQ(out0[i].i, exp0.i);
     EXPECT_EQ(out1[i].r, exp1.r);
@@ -329,16 +384,16 @@ TEST(oru_beamforming, ul_combine_fallbacks)
   c16_t out_beam[N_SC];
   combine_ul_beam_fd(fft, 1, 0, N_SC, &cb, 99, 0, out_beam); // beam out of range
   for (int i = 0; i < N_SC; i++) {
-    c16_t expected = c16mulShift(((c16_t *)buf)[i], conj16(cb.w[0][0][0]), 15);
+    c16_t expected = c16mulShift(((c16_t *)buf)[i], cb.w[0][0][0], 15);
     EXPECT_EQ(out_beam[i].r, expected.r);
     EXPECT_EQ(out_beam[i].i, expected.i);
   }
 }
 
-// Beam direction, not just arithmetic: a UE in the direction of DL beam 1 is received through a
-// channel proportional to beam 1's weights, X_a = w1[a] * s. Combining with beam 1 must recover s
-// at full array gain, and the orthogonal beam 2 must null it. (Combining with w instead of w^H
-// swaps the two: beam 1 would null the UE it serves.)
+// Beam direction, not just arithmetic: DL beam 1 reaches a UE with channel h when w1 is
+// proportional to conj(h), and the UL channel is the same h, so X_a = conj(w1[a]) * s. Combining
+// with beam 1 must recover s at full array gain, and the orthogonal beam 2 must null it.
+// (Combining with w^H instead of w swaps the two: beam 1 would null the UE it serves.)
 TEST(oru_beamforming, ul_combine_steers_to_dl_beam_direction)
 {
   const int16_t a = 23170; // 1/sqrt(2): unit-norm 2-element beams
@@ -353,8 +408,8 @@ TEST(oru_beamforming, ul_combine_steers_to_dl_beam_direction)
   const c16_t sig = {.r = 12000, .i = -7000};
   c16_t x0[N_SC], x1[N_SC];
   for (int i = 0; i < N_SC; i++) {
-    x0[i] = c16mulShift(sig, cb.w[0][0][0], 15);
-    x1[i] = c16mulShift(sig, cb.w[0][1][0], 15);
+    x0[i] = c16mulShift(sig, conj16(cb.w[0][0][0]), 15);
+    x1[i] = c16mulShift(sig, conj16(cb.w[0][1][0]), 15);
   }
   const c16_t *fft[2] = {x0, x1};
 
@@ -388,15 +443,15 @@ TEST(oru_beamforming, ul_combine_bin_range_only)
   const int k0 = 6, nk = 10;
   combine_ul_beam_fd(fft, 1, k0, nk, &cb, 0, 0, out);
   for (int i = 0; i < N_SC; i++) {
-    c16_t expected = i >= k0 && i < k0 + nk ? c16mulShift(((c16_t *)buf)[i], conj16(cb.w[0][0][0]), 15) : sentinel;
+    c16_t expected = i >= k0 && i < k0 + nk ? c16mulShift(((c16_t *)buf)[i], cb.w[0][0][0], 15) : sentinel;
     EXPECT_EQ(out[i].r, expected.r) << i;
     EXPECT_EQ(out[i].i, expected.i) << i;
   }
 }
 
-// The PRB range maps onto the unshifted FFT window the way fftshift() lays it out: every RE of the
-// range equals the full-window combine at its bin, every other bin is untouched. Odd and even PRB
-// counts, ranges on either side of DC and straddling it, and a range clamped at the band edge.
+// In the fftshifted layout a PRB range is the REs [start * 12, end * 12): every RE of the range equals
+// the full-window combine at the same index, every other entry is untouched. Odd and even PRB counts,
+// ranges on either side of DC and straddling it, and a range clamped at the band edge.
 TEST(oru_beamforming, ul_combine_prbs_matches_full_window)
 {
   oru_codebook_t cb = {0};
@@ -417,13 +472,13 @@ TEST(oru_beamforming, ul_combine_prbs_matches_full_window)
     }
     const c16_t *fft[2] = {x0.data(), x1.data()};
     combine_ul_beam_fd(fft, 2, 0, c.fft_size, &cb, 0, 0, full.data());
-    const int nbins = c.n_rb * NR_NB_SC_PER_RB, half = nbins / 2;
-    combine_ul_beam_prbs(fft, 2, c.fft_size, nbins, c.start, c.num, &cb, 0, 0, out.data());
+    const int nbins = c.n_rb * NR_NB_SC_PER_RB;
+    combine_ul_beam_prbs(fft, 2, nbins, c.start, c.num, &cb, 0, 0, out.data());
 
     std::vector<bool> in_range(c.fft_size, false);
     const int end = std::min(c.start + c.num, c.n_rb) * NR_NB_SC_PER_RB;
     for (int re = c.start * NR_NB_SC_PER_RB; re < end; re++) {
-      in_range[re < half ? c.fft_size - half + re : re - half] = true;
+      in_range[re] = true;
     }
     for (int k = 0; k < c.fft_size; k++) {
       const c16_t expected = in_range[k] ? full[k] : sentinel;

@@ -55,6 +55,7 @@ static unsigned int max_chan = 0;
 static channel_desc_t **defined_channels = NULL;
 static char *modellist_name = NULL;
 static int noise_power_dBFS = INVALID_DBFS_VALUE;
+static int use_orbital = 0;
 
 static const double default_amps_lin[] = {0.3868472, 0.3094778, 0.1547389, 0.0773694, 0.0386847, 0.0193424, 0.0096712, 0.0038685};
 static const double default_amp_lin[] = {1};
@@ -1610,6 +1611,7 @@ int modelid_fromstrtype(char *modeltype) {
 void init_channelmod(void) {
   paramdef_t channelmod_params[] = CHANNELMOD_PARAMS_DESC;
   int numparams = sizeofArray(channelmod_params);
+  modellist_name = NULL; // freed by end_configmodule(): a stale pointer would be reused as a buffer
   int ret = config_get(config_get_if(), channelmod_params, numparams, CHANNELMOD_SECTION);
   AssertFatal(ret >= 0, "configuration couldn't be performed");
   if (defined_channels == NULL) {
@@ -1643,11 +1645,11 @@ int load_channellist(uint8_t nb_tx, uint8_t nb_rx, double sampling_rate, uint64_
   for (int i=0; i<channel_list.numelt; i++) {
     int modid = modelid_fromstrtype( *(channel_list.paramarray[i][pindex_TYPE].strptr) );
 
-    if (modid <0) {
-      LOG_E(OCM,"Valid channel model types:\n");
+    if (modid < 0) {
+      LOG_E(OCM, "Valid channel model types:\n");
 
-      for (int m=0; channelmod_names[i].name != NULL ; m++) {
-        printf(" %s ", map_int_to_str(channelmod_names,m ));
+      for (int m = 0; channelmod_names[m].name != NULL; m++) {
+        printf(" %s ", channelmod_names[m].name);
       }
 
       AssertFatal(0, "\n  Choose a valid model type\n");
@@ -1683,6 +1685,11 @@ int load_channellist(uint8_t nb_tx, uint8_t nb_rx, double sampling_rate, uint64_
 
 int get_noise_power_dBFS(void) {
   return noise_power_dBFS;
+}
+
+int get_use_orbital(void)
+{
+  return use_orbital;
 }
 
 #ifdef RANDOM_CHANNEL_MAIN

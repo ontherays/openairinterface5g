@@ -104,7 +104,8 @@ int main(int argc, char **argv)
   float target_error_rate = 0.01;
 
   if ((uniqCfg = load_configmodule(argc, argv, CONFIG_ENABLECMDLINEONLY)) == 0) {
-    exit_fun("[NR_PBCHSIM] Error, configuration module init failed\n");
+    fprintf(stderr, "configuration module init failed\n");
+    return -1;
   }
 
   int c;
@@ -394,6 +395,8 @@ int main(int argc, char **argv)
         ssb_pdu[i].ssb_pdu_rel15.SsbBlockIndex = i;
         ssb_pdu[i].ssb_pdu_rel15.SsbSubcarrierOffset = sc_offset;
         ssb_pdu[i].ssb_pdu_rel15.ssbOffsetPointA = prb_offset;
+        ssb_pdu[i].ssb_pdu_rel15.precoding_and_beamforming.num_prgs = 1;
+        ssb_pdu[i].ssb_pdu_rel15.precoding_and_beamforming.prg_size = 20; // SSB is always 20 RBs
 
         start_symbol = nr_get_ssb_start_symbol(frame_parms,i);
         int slot = start_symbol/14;
@@ -406,36 +409,29 @@ int main(int argc, char **argv)
         int samp = get_samples_slot_timestamp(frame_parms, slot);
         for (aa = 0; aa < gNB->frame_parms.nb_antennas_tx; aa++) {
           if (cyclic_prefix_type == 1) {
-            for (int i = 0; i < 12; i++)
-              fftshift_inverse_inplace(gNB->common_vars.txdataF[aa] + i * frame_parms->ofdm_symbol_size,
-                                       frame_parms->N_RB_DL * NR_NB_SC_PER_RB,
-                                       frame_parms->ofdm_symbol_size);
-
-            PHY_ofdm_mod((int *)gNB->common_vars.txdataF[aa],
-                         (int *)&txdata[aa][samp],
-                         frame_parms->ofdm_symbol_size,
-                         12,
-                         frame_parms->nb_prefix_samples,
-                         CYCLIC_PREFIX);
+            PHY_ofdm_mod_shifted((int *)gNB->common_vars.txdataF[aa],
+                                 (int *)&txdata[aa][samp],
+                                 frame_parms->ofdm_symbol_size,
+                                 12,
+                                 frame_parms->nb_prefix_samples,
+                                 CYCLIC_PREFIX,
+                                 frame_parms->N_RB_DL * NR_NB_SC_PER_RB);
           } else {
-            for (int i = 0; i < 14; i++)
-              fftshift_inverse_inplace(gNB->common_vars.txdataF[aa] + i * frame_parms->ofdm_symbol_size,
-                                       frame_parms->N_RB_DL * NR_NB_SC_PER_RB,
-                                       frame_parms->ofdm_symbol_size);
+            PHY_ofdm_mod_shifted((int *)gNB->common_vars.txdataF[aa],
+                                 (int *)&txdata[aa][samp],
+                                 frame_parms->ofdm_symbol_size,
+                                 1,
+                                 frame_parms->nb_prefix_samples0,
+                                 CYCLIC_PREFIX,
+                                 frame_parms->N_RB_DL * NR_NB_SC_PER_RB);
 
-            PHY_ofdm_mod((int *)gNB->common_vars.txdataF[aa],
-                         (int *)&txdata[aa][samp],
-                         frame_parms->ofdm_symbol_size,
-                         1,
-                         frame_parms->nb_prefix_samples0,
-                         CYCLIC_PREFIX);
-
-            PHY_ofdm_mod((int *)gNB->common_vars.txdataF[aa] + frame_parms->ofdm_symbol_size,
-                         (int *)&txdata[aa][samp + frame_parms->nb_prefix_samples0 + frame_parms->ofdm_symbol_size],
-                         frame_parms->ofdm_symbol_size,
-                         13,
-                         frame_parms->nb_prefix_samples,
-                         CYCLIC_PREFIX);
+            PHY_ofdm_mod_shifted((int *)gNB->common_vars.txdataF[aa] + frame_parms->ofdm_symbol_size,
+                                 (int *)&txdata[aa][samp + frame_parms->nb_prefix_samples0 + frame_parms->ofdm_symbol_size],
+                                 frame_parms->ofdm_symbol_size,
+                                 13,
+                                 frame_parms->nb_prefix_samples,
+                                 CYCLIC_PREFIX,
+                                 frame_parms->N_RB_DL * NR_NB_SC_PER_RB);
           }
         }
       }
@@ -541,7 +537,7 @@ int main(int argc, char **argv)
         int16_t pbch_e_rx[NR_POLAR_PBCH_E];
         uint8_t log2_maxh = 0;
         for (int i = UE->symbol_offset + 1; i < UE->symbol_offset + 4; i++) {
-          nr_slot_fep(UE, frame_parms, proc.nr_slot_rx, i % frame_parms->symbols_per_slot, rxdataF, link_type_dl, 0, rxdata);
+          nr_slot_fep(UE, frame_parms, proc.frame_rx, proc.nr_slot_rx, i % frame_parms->symbols_per_slot, rxdataF, link_type_dl, 0, rxdata);
           __attribute__((aligned(32))) struct complex16 rxdataF_symb[frame_parms->nb_antennas_rx][frame_parms->ofdm_symbol_size];
           __attribute__((aligned(32))) struct complex16 dl_ch_estimates[frame_parms->nb_antennas_rx][frame_parms->ofdm_symbol_size];
 

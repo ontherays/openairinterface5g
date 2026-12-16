@@ -98,6 +98,19 @@ typedef struct pdu_session_param_s {
   ngap_cause_t cause;
 } rrc_pdu_session_param_t;
 
+/* Protocol-neutral PDCP COUNT value — used by both N2 and Xn SN Status Transfer */
+typedef struct {
+  uint32_t sn;
+  uint32_t hfn;
+} rrc_pdcp_count_t;
+
+/* Protocol-neutral per-DRB PDCP status — used by both N2 and Xn SN Status Transfer */
+typedef struct {
+  uint8_t drb_id;
+  rrc_pdcp_count_t ul_count;
+  rrc_pdcp_count_t dl_count;
+} rrc_drb_pdcp_status_t;
+
 typedef struct drb_s {
   int status;
   int drb_id;
@@ -123,6 +136,7 @@ typedef enum {
   RRC_PDUSESSION_RESOURCE_NOTIFY,
   RRC_UECAPABILITY_ENQUIRY,
   RRC_F1_NRDC_IN_PROGRESS,
+  RRC_SECURITY_MODE_COMMAND,
 } rrc_action_t;
 
 typedef struct nr_rrc_config {
@@ -221,6 +235,9 @@ typedef struct gNB_RRC_UE_s {
 
   uint32_t                           rrc_ue_id;
   uint64_t amf_ue_ngap_id;
+  /* Serving AMF's NG-C transport address; populated from NGAP Initial Context
+   * Setup Request and forwarded in Xn HO Request as cp_tnl_ip_source. */
+  transport_layer_addr_t amf_ng_ip;
   // Globally Unique AMF Identifier
   nr_guami_t ue_guami;
   // Serving PLMN of the UE
@@ -249,6 +266,7 @@ typedef struct gNB_RRC_UE_s {
   uint32_t                           ue_reconfiguration_counter;
   bool ongoing_reconfiguration;
   bool an_release; // flag if core requested UE release
+  bool xn_released; // flag if the Xn handover target released the UE (UE Context Release)
 
   /* NGUEContextSetup might come with PDU sessions, but setup needs to be
    * delayed after security (and capability); PDU sessions are stored here */
@@ -260,6 +278,11 @@ typedef struct gNB_RRC_UE_s {
 
   /* Nas Pdu */
   byte_array_t nas_pdu;
+
+  /* TS 38.413 9.3.3.23 / 38.304 §7.1: 0..1023, or UINT16_MAX if absent */
+  uint16_t ue_identity_index;
+  /* TS 38.413 9.3.1.90 UE Specific DRX RF {32,64,128,256}, 0 = absent */
+  uint16_t ue_specific_drx_rf;
 
   /* hack, see rrc_gNB_process_NGAP_PDUSESSION_SETUP_REQ() for more info */
   delayed_action_state_t delayed_action;

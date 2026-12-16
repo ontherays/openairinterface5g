@@ -36,6 +36,7 @@
 #define NGAP_INITIAL_CONTEXT_SETUP_REQ(mSGpTR)  (mSGpTR)->ittiMsg.ngap_initial_context_setup_req
 #define NGAP_UE_CONTEXT_RELEASE_COMMAND(mSGpTR) (mSGpTR)->ittiMsg.ngap_ue_release_command
 #define NGAP_UE_CONTEXT_RELEASE_COMPLETE(mSGpTR) (mSGpTR)->ittiMsg.ngap_ue_release_complete
+#define NGAP_UE_CONTEXT_LOCAL_RELEASE(mSGpTR) (mSGpTR)->ittiMsg.ngap_ue_local_release
 #define NGAP_PDUSESSION_SETUP_REQ(mSGpTR)              (mSGpTR)->ittiMsg.ngap_pdusession_setup_req
 #define NGAP_PDUSESSION_MODIFY_REQ(mSGpTR)              (mSGpTR)->ittiMsg.ngap_pdusession_modify_req
 #define NGAP_PAGING_IND(mSGpTR)                 (mSGpTR)->ittiMsg.ngap_paging_ind
@@ -305,12 +306,22 @@ typedef struct ngap_cause_s {
 typedef enum { FOREACH_CAUSE_RADIO_NETWORK(TO_ENUM) } ngap_cause_radio_network_t;
 
 /* Transport Cause (9.3.1.2 of 3GPP TS 38.413) */
-typedef enum {
-  NGAP_CAUSE_TRANSPORT_RESOURCE_UNAVAILABLE = 0,
-  NGAP_CAUSE_TRANSPORT_UNSPECIFIED = 1,
-} ngap_cause_transport_t;
+#define FOREACH_CAUSE_TRANSPORT(CAUSE_DEF)                \
+  CAUSE_DEF(NGAP_CAUSE_TRANSPORT_RESOURCE_UNAVAILABLE, 0) \
+  CAUSE_DEF(NGAP_CAUSE_TRANSPORT_UNSPECIFIED, 1)
 
-/** NGAP protocol cause values (9.3.1.2 of 3GPP TS 38.413) */
+typedef enum { FOREACH_CAUSE_TRANSPORT(TO_ENUM) } ngap_cause_transport_t;
+
+/* NAS Cause (9.3.1.2 of 3GPP TS 38.413) */
+#define FOREACH_CAUSE_NAS(CAUSE_DEF)                  \
+  CAUSE_DEF(NGAP_CAUSE_NAS_NORMAL_RELEASE, 0)         \
+  CAUSE_DEF(NGAP_CAUSE_NAS_AUTHENTICATION_FAILURE, 1) \
+  CAUSE_DEF(NGAP_CAUSE_NAS_DEREGISTER, 2)             \
+  CAUSE_DEF(NGAP_CAUSE_NAS_UNSPECIFIED, 3)
+
+typedef enum { FOREACH_CAUSE_NAS(TO_ENUM) } ngap_cause_nas_t;
+
+/* Protocol Cause (9.3.1.2 of 3GPP TS 38.413) */
 #define FOREACH_CAUSE_PROTOCOL(CAUSE_DEF)                                  \
   CAUSE_DEF(NGAP_CAUSE_PROTOCOL_TRANSFER_SYNTAX_ERROR, 0)                  \
   CAUSE_DEF(NGAP_CAUSE_PROTOCOL_ABSTRACT_SYNTAX_ERROR_REJECT, 1)           \
@@ -321,6 +332,17 @@ typedef enum {
   CAUSE_DEF(NGAP_CAUSE_PROTOCOL_UNSPECIFIED, 6)
 
 typedef enum { FOREACH_CAUSE_PROTOCOL(TO_ENUM) } ngap_cause_protocol_t;
+
+/* Misc Cause (9.3.1.2 of 3GPP TS 38.413) */
+#define FOREACH_CAUSE_MISC(CAUSE_DEF)                                      \
+  CAUSE_DEF(NGAP_CAUSE_MISC_CONTROL_PROCESSING_OVERLOAD, 0)                \
+  CAUSE_DEF(NGAP_CAUSE_MISC_NOT_ENOUGH_USER_PLANE_PROCESSING_RESOURCES, 1) \
+  CAUSE_DEF(NGAP_CAUSE_MISC_HARDWARE_FAILURE, 2)                           \
+  CAUSE_DEF(NGAP_CAUSE_MISC_OM_INTERVENTION, 3)                            \
+  CAUSE_DEF(NGAP_CAUSE_MISC_UNKNOWN_PLMN, 4)                               \
+  CAUSE_DEF(NGAP_CAUSE_MISC_UNSPECIFIED, 5)
+
+typedef enum { FOREACH_CAUSE_MISC(TO_ENUM) } ngap_cause_misc_t;
 
 typedef struct pdusession_failed_s {
   /* Unique pdusession_id for the UE. */
@@ -837,6 +859,9 @@ typedef struct ngap_initial_context_setup_req_s {
 
   uint64_t amf_ue_ngap_id;
 
+  /* Serving AMF's NG-C IP address, forwarded to RRC for use in Xn HO Request */
+  net_ip_address_t amf_ng_ip;
+
   /* UE aggregate maximum bitrate */
   bool has_ue_ambr;
   ngap_ambr_t ue_ambr;
@@ -866,6 +891,14 @@ typedef struct ngap_initial_context_setup_req_s {
   /* Nas Pdu */
   uint8_t                        nas_pdu_flag;
   byte_array_t nas_pdu;
+
+  /* Core Network Assistance Information for Inactive (optional)
+   * TS 38.413 UEIdentityIndexValue = 5G-S-TMSI mod 1024 */
+  bool has_ue_identity_index;
+  uint16_t ue_identity_index;
+  /* Optional UE Specific DRX (Paging DRX), radio frames */
+  bool has_ue_specific_drx;
+  uint16_t ue_specific_drx_rf;
 } ngap_initial_context_setup_req_t;
 
 typedef struct ngap_pdusession_setup_req_s {
@@ -932,6 +965,13 @@ typedef struct {
   // PDU Session ID (mandatory)
   uint8_t pdu_session_id[NR_MAX_NB_PDU_SESSIONS];
 } ngap_ue_release_complete_t;
+
+/* Remove the UE context in NGAP without signalling to the AMF
+ * (e.g. Xn handover source after UE Context Release from the target) */
+typedef struct {
+  // RAN UE NGAP ID (mandatory)
+  uint32_t gNB_ue_ngap_id;
+} ngap_ue_local_release_t;
 
 /* QoS Flow to Release Item (9.3.1.13 3GPP TS 38.413) */
 typedef struct qos_flow_to_release_s {

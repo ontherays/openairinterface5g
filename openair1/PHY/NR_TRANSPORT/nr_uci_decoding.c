@@ -62,7 +62,7 @@ static nr_uci_decoder_result_t uci_on_pusch_decoded_helper(const int16_t *llrs, 
   return res;
 }
 
-void nr_uci_decoding(PHY_VARS_gNB *phy_vars_gNB, NR_UL_IND_t *UL_INFO, int nb_pusch, const int *ULSCH_ids, int sfn, int slot)
+void nr_uci_decoding(PHY_VARS_gNB *phy_vars_gNB, nfapi_nr_uci_indication_t *uci_ind, int nb_pusch, const int *ULSCH_ids, int sfn, int slot)
 {
   for (uint8_t pusch_id = 0; pusch_id < nb_pusch; pusch_id++) {
     uint8_t ULSCH_id = ULSCH_ids[pusch_id];
@@ -72,7 +72,6 @@ void nr_uci_decoding(PHY_VARS_gNB *phy_vars_gNB, NR_UL_IND_t *UL_INFO, int nb_pu
       continue;
     nfapi_nr_pusch_uci_t *pusch_uci = &pusch_pdu->pusch_uci;
     NR_gNB_PUSCH *pusch = &phy_vars_gNB->pusch_vars[ULSCH_id];
-    nfapi_nr_uci_indication_t *uci_ind = &UL_INFO->uci_ind;
     uci_ind->sfn = sfn;
     uci_ind->slot = slot;
     nfapi_nr_uci_t *uci = uci_ind->uci_list + uci_ind->num_ucis;
@@ -95,7 +94,6 @@ void nr_uci_decoding(PHY_VARS_gNB *phy_vars_gNB, NR_UL_IND_t *UL_INFO, int nb_pu
       pusch_ind->harq.harq_crc = ack_res.crc_result;
       pusch_ind->harq.harq_bit_len = pusch_uci->harq_ack_bit_length;
       bytes = (pusch_uci->harq_ack_bit_length + 7) / 8;
-      pusch_ind->harq.harq_payload = calloc_or_fail(bytes, sizeof(uint8_t));
       set_uci_payload(&ack_res.payload, pusch_uci->harq_ack_bit_length, bytes, pusch_ind->harq.harq_payload, sfn, slot);
     }
     if (pusch_uci->csi_part1_bit_length > 0) {
@@ -107,7 +105,6 @@ void nr_uci_decoding(PHY_VARS_gNB *phy_vars_gNB, NR_UL_IND_t *UL_INFO, int nb_pu
       pusch_ind->csi_part1.csi_part1_crc = csi1_res.crc_result;
       pusch_ind->csi_part1.csi_part1_bit_len = pusch_uci->csi_part1_bit_length;
       bytes = (pusch_uci->csi_part1_bit_length + 7) / 8;
-      pusch_ind->csi_part1.csi_part1_payload = calloc_or_fail(bytes, sizeof(uint8_t));
       set_uci_payload(&csi1_res.payload, pusch_uci->csi_part1_bit_length, bytes, pusch_ind->csi_part1.csi_part1_payload, sfn, slot);
     }
     if (pusch_uci->csi_part2_bit_length > 0) {
@@ -119,7 +116,6 @@ void nr_uci_decoding(PHY_VARS_gNB *phy_vars_gNB, NR_UL_IND_t *UL_INFO, int nb_pu
       pusch_ind->csi_part2.csi_part2_crc = csi2_res.crc_result;
       pusch_ind->csi_part2.csi_part2_bit_len = pusch_uci->csi_part2_bit_length;
       bytes = (pusch_uci->csi_part2_bit_length + 7) / 8;
-      pusch_ind->csi_part2.csi_part2_payload = calloc_or_fail(bytes, sizeof(uint8_t));
       set_uci_payload(&csi2_res.payload, pusch_uci->csi_part2_bit_length, bytes, pusch_ind->csi_part2.csi_part2_payload, sfn, slot);
     }
     uci_ind->num_ucis += 1;

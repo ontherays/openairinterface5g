@@ -110,7 +110,8 @@ int main(int argc, char **argv)
   bool print_perf = false;
 
   if ((uniqCfg = load_configmodule(argc, argv, CONFIG_ENABLECMDLINEONLY)) == 0) {
-    exit_fun("[NR_PUCCHSIM] Error, configuration module init failed\n");
+    fprintf(stderr, "configuration module init failed\n");
+    return -1;
   }
 
   randominit();
@@ -770,7 +771,6 @@ int main(int argc, char **argv)
             }
           }
         }
-        free(uci_pdu.csi_part1.csi_part1_payload);
       }
     }
     if (sr_flag == 1)

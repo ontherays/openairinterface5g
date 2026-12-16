@@ -54,7 +54,11 @@ void *nrmac_stats_thread(void *arg) {
     return NULL;
   }
 
-  while (oai_exit == 0) {
+  while (!gNB->stats_thread_exit) {
+    if (ftruncate(fileno(file), 0) != 0 || fseek(file, 0, SEEK_SET) != 0) {
+      LOG_E(NR_MAC, "error while writing nrMAC_stats.log: %d, %s\n", errno, strerror(errno));
+      break;
+    }
     char *p = output;
     NR_SCHED_LOCK(&gNB->sched_lock);
     FOR_EACH_SEQ_ARR(nr_cell_sched_t *, cell, &gNB->cells) {
@@ -62,6 +66,7 @@ void *nrmac_stats_thread(void *arg) {
       p += snprintf(p, end - p, "=== Cell %zu ===\n", i);
       p += dump_mac_stats(gNB, cell, p, end - p, false);
       p += snprintf(p, end - p, "\n");
+      p += print_meas_log_header(NULL, NULL, p, end - p, cpu_meas_enabled);
       p += print_meas_log(&cell->gNB_scheduler, "gNB_scheduler", NULL, NULL, p, end - p);
       p += print_meas_log(&cell->rx_ulsch_sdu, "rx_ulsch_sdu", NULL, NULL, p, end - p);
       p += print_meas_log(&cell->schedule_dlsch, "dlsch scheduler", NULL, NULL, p, end - p);
@@ -79,10 +84,6 @@ void *nrmac_stats_thread(void *arg) {
       break;
     }
     sleep(1);
-    if (ftruncate(fileno(file), 0) != 0 || fseek(file, 0, SEEK_SET) != 0) {
-      LOG_E(NR_MAC, "error while writing nrMAC_stats.log: %d, %s\n", errno, strerror(errno));
-      break;
-    }
   }
   fclose(file);
   return NULL;
@@ -123,7 +124,7 @@ size_t dump_mac_stats(gNB_MAC_INST *gNB, const nr_cell_sched_t *cell, char *outp
       output = st_append(output, end, "(none)");
     }
 
-    bool in_sync = !sched_ctrl->ul_failure;
+    bool in_sync = !sched_ctrl->link_failure;
     output = st_append(output,
                        end,
                        " %s PH %d dB PCMAX %d dBm",
@@ -341,6 +342,8 @@ void ind_delete_nr_ue_data(void *p)
 
 void mac_top_destroy_gNB(gNB_MAC_INST *mac)
 {
+  mac->stats_thread_exit = true;
+  pthread_join(mac->stats_thread, NULL);
   NR_UEs_t *UE_info = &mac->UE_info;
   hashtable_destroy(&UE_info->connected_ues, delete_nr_ue_data);
   seq_arr_free(&UE_info->connected_ues_list, NULL);
@@ -350,6 +353,7 @@ void mac_top_destroy_gNB(gNB_MAC_INST *mac)
     free_f1ap_setup_response(mac->f1_config.setup_resp);
   free(mac->f1_config.setup_resp);
   free(mac->positioning_config);
+  free(mac->prs_config);
 
   seq_arr_free(&mac->cells, seq_arr_cell_free);
 }

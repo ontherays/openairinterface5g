@@ -24,7 +24,7 @@
 #include "PHY/MODULATION/nr_modulation.h"
 #include "PHY/NR_REFSIG/ptrs_nr.h"
 #include "PHY/NR_REFSIG/ul_ref_seq_nr.h"
-#include "PHY/NR_TRANSPORT/nr_transport_common_proto.h"
+#include "PHY/nr_phy_common/inc/nr_phy_common.h"
 #include "PHY/NR_TRANSPORT/nr_ulsch.h"
 #include "PHY/NR_UE_TRANSPORT/nr_transport_ue.h"
 #include "PHY/TOOLS/tools_defs.h"
@@ -54,6 +54,7 @@
 #include "fapi_nr_ue_interface.h"
 #include "nfapi_interface.h"
 #include "nfapi_nr_interface_scf.h"
+#include "nfapi/open-nFAPI/fapi/inc/nr_fapi_p5_utils.h"
 #include "nr_ue_phy_meas.h"
 #include "openair1/SIMULATION/NR_PHY/nr_unitary_defs.h"
 #include "openair1/SIMULATION/TOOLS/sim.h"
@@ -86,10 +87,6 @@ THREAD_STRUCT thread_struct;
 
 // NTN cellSpecificKoffset-r17, but in slots for DL SCS
 
-void nr_derive_key_ng_ran_star(uint16_t pci, uint64_t nr_arfcn_dl, const uint8_t key[32], uint8_t *key_ng_ran_star)
-{
-}
-
 /* this is a hack, but necessary for E2 agent. We compile in all of RRC
  * (because of CMakeLists.txt), but we don't need it (only nr_radio_config.c).
  * however, if E2 agent is defined, the following functions are used in
@@ -100,11 +97,6 @@ void e1_bearer_context_setup(const e1ap_bearer_setup_req_t *req) { abort(); }
 void e1_bearer_context_modif(const e1ap_bearer_mod_req_t *req) { abort(); }
 void e1_bearer_context_mod_confirm(const e1ap_bearer_mod_confirm_t *conf) { abort(); }
 void e1_bearer_release_cmd(const e1ap_bearer_release_cmd_t *cmd) { abort(); }
-
-void nr_derive_key(int alg_type, uint8_t alg_id, const uint8_t key[32], uint8_t out[16])
-{
-  (void)alg_type;
-}
 
 nrUE_params_t nrUE_params;
 
@@ -185,13 +177,16 @@ int main(int argc, char *argv[])
   int ibwp_rboffset=41;
   int params_from_file = 0;
   int threadCnt=0;
-  int max_ldpc_iterations = 5;
+  int max_ldpc_iterations = 6;
+  int pusch_mimo_rx = NR_PUSCH_RX_LBEST;
+  double rx_gain_dB = 0; // -K: gain on signal+noise at the gNB input (same SNR, different level)
   int num_antennas_per_thread = 1;
   uint32_t log_format = 0;
   int threequarter_fs = 0;
 
   if ((uniqCfg = load_configmodule(argc, argv, CONFIG_ENABLECMDLINEONLY)) == 0) {
-    exit_fun("[NR_ULSIM] Error, configuration module init failed\n");
+    fprintf(stderr, "configuration module init failed\n");
+    return -1;
   }
   int ul_proc_error = 0; // uplink processing checking status flag
   randominit();
@@ -214,7 +209,7 @@ int main(int argc, char *argv[])
   void *d_channel_coeffs_gpu = NULL;
 #endif
 
-  while ((c = getopt(argc, argv, "--:O:a:b:c:d:ef:g:h:i:jk:l:m:n:o:p:q:r:s:t:u:v:w:y:z:A:C:F:G:H:I:M:N:PR:S:T:U:L:ZW:E:X:Y:"))
+  while ((c = getopt(argc, argv, "--:O:a:b:c:d:D:ef:g:h:i:jk:l:m:n:o:p:q:r:s:t:u:v:w:y:z:A:C:F:G:H:I:M:N:PR:S:T:U:L:ZW:E:X:Y:K:"))
          != -1) {
     /* ignore long options starting with '--', option '-O' and their arguments that are handled by configmodule */
     /* with this opstring getopt returns 1 for non-option arguments, refer to 'man 3 getopt' */
@@ -479,9 +474,8 @@ int main(int argc, char *argv[])
       break;
 
     case 'Y':
-      threadCnt = sizeof(gNBthreads)-1;
-      strncpy(gNBthreads, optarg, threadCnt);
-      gNBthreads[threadCnt]=0;
+      strncpy(gNBthreads, optarg, sizeof(gNBthreads) - 1);
+      gNBthreads[sizeof(gNBthreads) - 1] = 0;
       setAffinity=true;
       break;
 
@@ -490,6 +484,15 @@ int main(int argc, char *argv[])
       num_dmrs_cdm_grps_no_data = 2;
       mcs_table = 3;
       printf("NOTE: TRANSFORM PRECODING (SC-FDMA) is ENABLED in UPLINK (0 - ENABLE, 1 - DISABLE) : %d \n", transform_precoding);
+      break;
+
+    case 'K':
+      rx_gain_dB = atof(optarg);
+      break;
+
+    case 'D':
+      pusch_mimo_rx = nr_pusch_mimo_rx_from_str(optarg);
+      AssertFatal(pusch_mimo_rx >= 0, "-D %s: must be lbest, mmse or ml\n", optarg);
       break;
 
     case 'E':
@@ -515,6 +518,7 @@ int main(int argc, char *argv[])
       printf("-c RNTI\n");
       printf("-C Specify the number of threads for the simulation\n");
       printf("-d Introduce delay in terms of number of samples\n");
+      printf("-D 2-layer PUSCH receiver: lbest (default), mmse, ml\n");
       printf("-e To simulate MSG3 configuration\n");
       printf("-E {SRS: [0] Disabled, [1] Enabled} e.g. -E 1\n");
       printf("-f <flag> Enable optional feature flag. Available flags:\n");
@@ -532,6 +536,7 @@ int main(int argc, char *argv[])
       printf("-I Maximum LDPC decoder iterations\n");
       printf("-j Save signal buffers in binary format\n");
       printf("-k 3/4 sampling\n");
+      printf("-K <dB> gain applied to signal and noise at the gNB input: same SNR, different received level (default 0)\n");
       printf("-l PUSCH DMRS length: 1 or 2\n");
       printf("-L <log level, 0(errors), 1(warning), 2(info) 3(debug) 4 (trace)>\n");
       printf("-m MCS value\n");
@@ -603,12 +608,14 @@ int main(int argc, char *argv[])
     initNamedTpool(gNBthreads, &gNB->threadPool, true, "gNB-tpool");
 
   NR_UL_IND_t UL_INFO = {0};
+  UL_INFO.uci_ind.uci_list = UL_INFO.uci_pdu_list;
   UL_INFO.crc_ind.crc_list = UL_INFO.crc_pdu_list;
   UL_INFO.rx_ind.pdu_list = UL_INFO.rx_pdu_list;
-  UL_INFO.rx_ind.number_of_pdus = 0;
-  UL_INFO.crc_ind.number_crcs = 0;
+  UL_INFO.srs_ind.pdu_list = UL_INFO.srs_pdu_list;
+  UL_INFO.srs_toa_vendor_ext_ind.pdu_list = UL_INFO.srs_toa_vendor_ext_pdu_list;
   gNB->max_ldpc_iterations = max_ldpc_iterations;
   gNB->pusch_thres = -20;
+  gNB->pusch_mimo_rx = pusch_mimo_rx;
   gNB->frame_parms.N_RB_DL = N_RB_DL;
   gNB->frame_parms.N_RB_UL = N_RB_UL;
   gNB->frame_parms.Ncp = extended_prefix_flag ? NR_EXTENDED : NR_NORMAL;
@@ -638,17 +645,18 @@ int main(int argc, char *argv[])
   // TODO do a UECAP for phy-sim
   const nr_mac_config_t conf = {.pdsch_AntennaPorts = {.N1 = 1, .N2 = 1, .XP = 1},
                                 .pusch_AntennaPorts = n_rx,
-                                .minRXTXTIME = 0,
                                 .do_CSIRS = 0,
                                 .do_SRS = 0,
                                 .num_dlharq = 16,
                                 .num_ulharq = 16,
+                                .max_num_rsrp = 1,
                                 .force_256qam_off = false,
                                 .timer_config.sr_ProhibitTimer = 0,
                                 .timer_config.sr_TransMax = 64,
                                 .timer_config.sr_ProhibitTimer_v1700 = 0,
                                 .timer_config.t300 = 400,
                                 .timer_config.t301 = 400,
+                                .timer_config.t304 = 2000,
                                 .timer_config.t310 = 2000,
                                 .timer_config.n310 = 10,
                                 .timer_config.t311 = 3000,
@@ -686,6 +694,8 @@ int main(int argc, char *argv[])
   nr_cell_sched_t *cell = nr_mac_cell_alloc(nrmac, scc);
   nr_mac_cell_config_scc(cell, scc, &conf);
   nr_mac_send_config_req(nrmac, &cell->config, nr_mac_get_cell_phy_id(nrmac, cell));
+  // we are done with the interface, and don't need it anymore
+  free_and_zero(gNB->if_inst);
 
   NR_UE_NR_Capability_t* UE_Capability_nr = CALLOC(1,sizeof(NR_UE_NR_Capability_t));
   prepare_sim_uecap(UE_Capability_nr, scc, mu, N_RB_UL, 0, mcs_table);
@@ -695,7 +705,8 @@ int main(int argc, char *argv[])
   const NR_feature_set_ids_t uecap_fs_ids = {.dl_feature_set_percc_id = 1,
                                              .ul_feature_set_percc_id = 1};
   NR_CellGroupConfig_t *scg = get_default_secondaryCellGroup(scc, UE_Capability_nr, &uecap_fs_ids, 0, 1, &conf, cell, uid, ssb_index);
-  scg->spCellConfig->reconfigurationWithSync = get_reconfiguration_with_sync(rnti, uid, scc, frame);
+  ASN_STRUCT_FREE(asn_DEF_NR_UE_NR_Capability, UE_Capability_nr);
+  scg->spCellConfig->reconfigurationWithSync = get_reconfiguration_with_sync(rnti, uid, cell, frame);
 
   NR_BCCH_BCH_Message_t *mib = get_new_MIB_NR(scc);
 
@@ -790,6 +801,7 @@ int main(int argc, char *argv[])
   }
 
   init_nr_ue_transport(UE);
+  init_nr_ue_phy_cpu_stats(&UE->phy_cpu_stats);
 
   //Configure UE
   int capability_rx2tx = 3;
@@ -819,15 +831,17 @@ int main(int argc, char *argv[])
   nfapi_nr_ul_tti_request_t *UL_tti_req = &Sched_INFO->UL_tti_req;
 
   time_stats_t channel_stats = {0};
+  time_stats_t ofdm_demod_stats = {0}; // gNB OFDM demodulation: DFT + FFT shift + phase compensation, all antennas
   time_stats_t noise_stats = {0};
   time_stats_t pipeline_stats = {0};
-  init_sorted_list_meas(&gNB->phy_proc_rx, max_rounds * n_trials);
 
   nr_phy_data_tx_t phy_data = {0};
 
   uint32_t errors_decoding = 0;
 
   fapi_nr_ul_config_request_t ul_config = {0};
+  nfapi_nr_ptrs_ports_t gnb_ptrs_ports[2] = {0};
+  nfapi_nr_ue_ptrs_ports_t ue_ptrs_ports[2] = {0};
 
   uint8_t ptrs_mcs1 = 2;
   uint8_t ptrs_mcs2 = 4;
@@ -908,7 +922,7 @@ int main(int argc, char *argv[])
 
   ulsch_input_buffer[0] = 0x31;
   for (i = 1; i < TBS/8; i++) {
-    ulsch_input_buffer[i] = (uint8_t)rand();
+    ulsch_input_buffer[i] = (uint8_t)(floor(uniformrandom() * 256));
   }
 
   uint8_t ptrs_time_density = get_L_ptrs(ptrs_mcs1, ptrs_mcs2, ptrs_mcs3, Imcs, mcs_table);
@@ -1024,7 +1038,6 @@ int main(int argc, char *argv[])
   //---------------
   int ret = 1;
   int srs_ret = do_SRS;
-  init_sorted_list_meas(&gNB->phy_proc_tx, 4 * n_trials);
   for (SNR = snr0; SNR <= snr1 && !stop; SNR += snr_step) {
 
     int error_flag = 0;
@@ -1033,14 +1046,11 @@ int main(int argc, char *argv[])
     effTP = 0;
     roundStats = 0;
     reset_meas(&gNB->phy_proc_rx);
+    reset_meas(&ofdm_demod_stats);
     reset_meas(&gNB->rx_pusch_stats);
     reset_meas(&gNB->rx_pusch_init_stats);
     reset_meas(&gNB->rx_pusch_symbol_processing_stats);
     reset_meas(&gNB->pusch_extraction_stats);
-    reset_meas(&gNB->pusch_channel_compensation_stats);
-    reset_meas(&gNB->ulsch_llr_stats);
-    reset_meas(&gNB->ulsch_layer_demapping_stats);
-    reset_meas(&gNB->ulsch_unscrambling_stats);
     reset_meas(&gNB->ulsch_decoding_stats);
     reset_meas(&gNB->ts_ldpc_decode);
     reset_meas(&gNB->ulsch_channel_estimation_stats);
@@ -1053,7 +1063,7 @@ int main(int argc, char *argv[])
     reset_meas(&gNB->srs_report_tlv_stats);
     reset_meas(&gNB->srs_beam_report_stats);
     reset_meas(&gNB->srs_iq_matrix_stats);
-    init_nr_ue_phy_cpu_stats(&UE->phy_cpu_stats);
+    reset_nr_ue_phy_cpu_stats(&UE->phy_cpu_stats);
 
     uint32_t errors_scrambling[16] = {0};
     int n_errors[16] = {0};
@@ -1156,12 +1166,14 @@ int main(int argc, char *argv[])
         }
         pusch_pdu->pusch_ptrs.ptrs_time_density = ptrs_time_density;
         pusch_pdu->pusch_ptrs.ptrs_freq_density = ptrs_freq_density;
-        pusch_pdu->pusch_ptrs.ptrs_ports_list = (nfapi_nr_ptrs_ports_t *)malloc_or_fail(2 * sizeof(nfapi_nr_ptrs_ports_t));
+        pusch_pdu->pusch_ptrs.ptrs_ports_list = gnb_ptrs_ports;
         pusch_pdu->pusch_ptrs.ptrs_ports_list[0].ptrs_re_offset = 0;
         pusch_pdu->pusch_ptrs.num_ptrs_ports = 1;
         pusch_pdu->maintenance_parms_v3.ldpcBaseGraph = get_BG(TBS, code_rate);
         pusch_pdu->param_v4.numSpatialStreamIndices = conf.pusch_AntennaPorts;
-        memcpy(pusch_pdu->param_v4.spatialStreamIndices, conf.spatial_stream_index, sizeof(conf.spatial_stream_index));
+        memcpy(pusch_pdu->param_v4.spatialStreamIndices,
+               conf.spatial_stream_index,
+               sizeof(pusch_pdu->param_v4.spatialStreamIndices));
 
         // if transform precoding is enabled
         if (transform_precoding == transformPrecoder_enabled) {
@@ -1264,8 +1276,7 @@ int main(int argc, char *argv[])
         }
         pusch_config_pdu->pusch_ptrs.ptrs_time_density = ptrs_time_density;
         pusch_config_pdu->pusch_ptrs.ptrs_freq_density = ptrs_freq_density;
-        pusch_config_pdu->pusch_ptrs.ptrs_ports_list =
-            (nfapi_nr_ue_ptrs_ports_t *)malloc_or_fail(2 * sizeof(nfapi_nr_ue_ptrs_ports_t));
+        pusch_config_pdu->pusch_ptrs.ptrs_ports_list = ue_ptrs_ports;
         pusch_config_pdu->pusch_ptrs.ptrs_ports_list[0].ptrs_re_offset = 0;
         pusch_config_pdu->pusch_ptrs.num_ptrs_ports = 1;
         pusch_config_pdu->transform_precoding = transform_precoding;
@@ -1428,6 +1439,16 @@ int main(int argc, char *argv[])
             start_meas(&channel_stats);
             multipath_channel_float(UE2gNB, tx_sig_for_cpu, r_re, r_im, slot_length, 0, (n_trials == 1) ? 1 : 0);
             stop_meas(&channel_stats);
+            float sigma_rx = sigma;
+            if (rx_gain_dB != 0) {
+              const float g = pow(10, rx_gain_dB / 20);
+              for (int ap = 0; ap < n_rx; ap++)
+                for (int k = 0; k < slot_length; k++) {
+                  r_re[ap][k] *= g;
+                  r_im[ap][k] *= g;
+                }
+              sigma_rx *= g * g;
+            }
 
             free(tx_sig_for_cpu);
 
@@ -1436,7 +1457,7 @@ int main(int argc, char *argv[])
             add_noise_float(rxdata,
                             (const float **)r_re,
                             (const float **)r_im,
-                            (float)sigma,
+                            sigma_rx,
                             slot_length,
                             slot_offset,
                             ts,
@@ -1451,15 +1472,13 @@ int main(int argc, char *argv[])
         //----------------------------------------------------------
         //------------------- gNB phy procedures -------------------
         //----------------------------------------------------------
-        UL_INFO.rx_ind.number_of_pdus = 0;
-        UL_INFO.crc_ind.number_crcs = 0;
-        UL_INFO.srs_ind.number_of_pdus = 0;
 
         //----------- OFDM Demodulation and RX rotation--------------------------
         bool was_symbol_used[NR_SYMBOLS_PER_SLOT] = {0};
         for (int i = 0; i < NR_SYMBOLS_PER_SLOT; i++) {
           was_symbol_used[i] = true;
         }
+        start_meas(&ofdm_demod_stats);
         nr_ofdm_demod_and_rx_rotation(rxdata,
                                       gNB->common_vars.rxdataF,
                                       &gNB->frame_parms,
@@ -1468,8 +1487,16 @@ int main(int argc, char *argv[])
                                       0,
                                       link_type_ul,
                                       was_symbol_used);
+        stop_meas(&ofdm_demod_stats);
 
-        ul_proc_error = phy_procedures_gNB_uespec_RX(gNB, frame, slot, &UL_INFO);
+        ul_proc_error = phy_procedures_gNB_uespec_RX(gNB,
+                                                     frame,
+                                                     slot,
+                                                     &UL_INFO.uci_ind,
+                                                     &UL_INFO.crc_ind,
+                                                     &UL_INFO.rx_ind,
+                                                     &UL_INFO.srs_ind,
+                                                     &UL_INFO.srs_toa_vendor_ext_ind);
 
         if (n_trials == 1 && round == 0) {
           LOG_M("rxsig0.m", "rx0", &rxdata[0][slot_offset], slot_length, 1, 1 | log_format);
@@ -1723,6 +1750,7 @@ int main(int argc, char *argv[])
       }
 
       printf("\ngNB RX\n");
+      printStatIndent(&ofdm_demod_stats, "OFDM demod (DFT, FFT shift, rotation)");
       printDistribution(&gNB->phy_proc_rx, "Total PHY proc rx");
       printStatIndent(&gNB->rx_pusch_stats, "RX PUSCH time");
       printStatIndent2(&gNB->ulsch_channel_estimation_stats, "ULSCH channel estimation time");
@@ -1731,14 +1759,6 @@ int main(int argc, char *argv[])
       printStatIndent2(&gNB->rx_pusch_symbol_processing_stats, "RX PUSCH Symbol Processing time");
       gNB->pusch_extraction_stats.trials = gNB->rx_pusch_symbol_processing_stats.trials;
       printStatIndent3(&gNB->pusch_extraction_stats, "RX PUSCH extraction");
-      gNB->pusch_channel_compensation_stats.trials = gNB->rx_pusch_symbol_processing_stats.trials;
-      printStatIndent3(&gNB->pusch_channel_compensation_stats, "RX PUSCH channel compensation");
-      gNB->ulsch_llr_stats.trials = gNB->rx_pusch_symbol_processing_stats.trials;
-      printStatIndent3(&gNB->ulsch_llr_stats, "RX PUSCH LLR");
-      gNB->ulsch_layer_demapping_stats.trials = gNB->rx_pusch_symbol_processing_stats.trials;
-      printStatIndent3(&gNB->ulsch_layer_demapping_stats, "RX PUSCH layer demapping");
-      gNB->ulsch_unscrambling_stats.trials = gNB->rx_pusch_symbol_processing_stats.trials;
-      printStatIndent3(&gNB->ulsch_unscrambling_stats, "RX PUSCH unscrambling");
       printStatIndent(&gNB->ulsch_decoding_stats,"ULSCH total decoding time");
       printStatIndent2(&gNB->ts_ldpc_decode, "ULSCH segments decoding time");
       printStatIndent(&gNB->rx_srs_stats,"RX SRS time");
@@ -1789,10 +1809,11 @@ int main(int argc, char *argv[])
           length_dmrs,
           num_dmrs_cdm_grps_no_data);
 
-  free_sorted_list_meas(&gNB->phy_proc_rx);
-  free_MIB_NR(mib);
+  abortTpool(&nrUE_params.Tpool);
+  abortTpool(&gNB->threadPool);
 
-  free_nrLDPC_coding_interface(&gNB->nrLDPC_coding_interface);
+  free_MIB_NR(mib);
+  free(Sched_INFO);
 
   if (output_fd)
     fclose(output_fd);
@@ -1806,9 +1827,27 @@ int main(int argc, char *argv[])
     free(filename_csv);
   }
 
+  term_nr_ue_transport(UE);
+  free_nr_ue_phy_cpu_stats(&UE->phy_cpu_stats);
+  term_nr_ue_signal(UE);
+
   free(nrPHY_vars_UE_g[0][0]);
   free(nrPHY_vars_UE_g[0]);
   free(nrPHY_vars_UE_g);
+
+  for (int i = 0; i < n_tx; i++)
+    free_and_zero(s_interleaved[i]);
+  free_and_zero(s_interleaved);
+  for (int i = 0; i < n_rx; i++) {
+    free_and_zero(r_re[i]);
+    free_and_zero(r_im[i]);
+    free_and_zero(rxdata[i]);
+    free_and_zero(gNB->common_vars.rxdataF[i]);
+  }
+  free_and_zero(r_re);
+  free_and_zero(r_im);
+  free_and_zero(rxdata);
+  free_channel_desc_scm(UE2gNB);
 
 #ifdef CHANNEL_SIM_CUDA
   free_cuda_chsim_buffers(use_cuda,
@@ -1820,7 +1859,16 @@ int main(int argc, char *argv[])
                           &h_final_output_pinned,
                           &h_channel_coeffs,
                           &d_channel_coeffs_gpu);
+#else
+  free_and_zero(h_tx_sig_pinned);
 #endif
+
+  phy_free_nr_gNB(gNB);
+  free_config_request(&gNB->gNB_config);
+  free_and_zero(gNB->RU_list[0]);
+  free_and_zero(RC.gNB[0]);
+  free_and_zero(RC.gNB);
+  gNB = NULL;
 
   return ret;
 }

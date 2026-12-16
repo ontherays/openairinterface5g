@@ -36,7 +36,6 @@
 #include "PHY/CODING/nrLDPC_coding/nrLDPC_coding_interface.h"
 #include "PHY/INIT/nr_phy_init.h"
 #include "PHY/NR_TRANSPORT/nr_dlsch.h"
-#include "PHY/NR_TRANSPORT/nr_transport_common_proto.h"
 #include "PHY/TOOLS/tools_defs.h"
 #include "PHY/defs_gNB.h"
 #include "PHY/defs_nr_common.h"
@@ -344,11 +343,13 @@ int main(int argc, char **argv)
   const nr_mac_config_t conf = {
       .pdsch_AntennaPorts = pdsch_AntennaPorts,
       .pusch_AntennaPorts = 1,
-      .minRXTXTIME = 6,
+      .min_k1 = 6,
+      .min_k2 = 6,
       .do_CSIRS = 0,
       .do_SRS = 0,
       .num_dlharq = 16,
       .num_ulharq = 16,
+      .max_num_rsrp = 1,
       .maxMIMO_layers = bench_target_layers,
       .force_256qam_off = false,
       .timer_config.sr_ProhibitTimer = 0,
@@ -356,6 +357,7 @@ int main(int argc, char **argv)
       .timer_config.sr_ProhibitTimer_v1700 = 0,
       .timer_config.t300 = 400,
       .timer_config.t301 = 400,
+      .timer_config.t304 = 2000,
       .timer_config.t310 = 2000,
       .timer_config.n310 = 10,
       .timer_config.t311 = 3000,
@@ -405,7 +407,7 @@ int main(int argc, char **argv)
     rnti_t rnti = 0x1234 + u;
     NR_feature_set_ids_t ids = {0};
     NR_CellGroupConfig_t *cg = get_default_secondaryCellGroup(scc, NULL, &ids, 0, 1, &conf, cell, u, 0);
-    cg->spCellConfig->reconfigurationWithSync = get_reconfiguration_with_sync(rnti, u, scc, 0);
+    cg->spCellConfig->reconfigurationWithSync = get_reconfiguration_with_sync(rnti, u, cell, 0);
 
     /* Add DRB 1 to CellGroup so nr_mac_add_test_ue registers LCID 4. Default is
      * RLC UM (no real UE to ACK an AM TX). In AM mode (-A) we use AM and inject
@@ -498,19 +500,19 @@ int main(int argc, char **argv)
       NR_UE_sched_ctrl_t *sc = &UE->UE_sched_ctrl;
       while (sc->feedback_dl_harq.head >= 0) {
         int pid = sc->feedback_dl_harq.head;
-        remove_front_nr_list(&sc->feedback_dl_harq);
+        id_list_pop_front(&sc->feedback_dl_harq);
         bool nack = (target_bler > 0.0) && (uniformrandom() < target_bler);
         if (nack && sc->harq_processes[pid].round < cell->dl_bler.harq_round_max - 1) {
           /* NACK: bump round, send to retransmission */
           sc->harq_processes[pid].round++;
           sc->harq_processes[pid].is_waiting = false;
-          add_tail_nr_list(&sc->retrans_dl_harq, pid);
+          id_list_push_back(&sc->retrans_dl_harq, pid);
         } else {
           /* ACK (or max rounds reached): recycle */
           sc->harq_processes[pid].round = 0;
           sc->harq_processes[pid].ndi ^= 1;
           sc->harq_processes[pid].is_waiting = false;
-          add_tail_nr_list(&sc->available_dl_harq, pid);
+          id_list_push_back(&sc->available_dl_harq, pid);
         }
       }
     }
@@ -536,7 +538,9 @@ int main(int argc, char **argv)
     reset_sched_response(sched_rsp, frame, slot, 0, 0);
 
     clock_gettime(CLOCK_MONOTONIC, &ts0);
-    gNB_dlsch_ulsch_scheduler(0, 0, frame, slot, sched_rsp);
+    NR_SCHED_LOCK(&gNB_mac->sched_lock);
+    gNB_dlsch_ulsch_scheduler(gNB_mac, cell, frame, slot, sched_rsp);
+    NR_SCHED_UNLOCK(&gNB_mac->sched_lock);
     clock_gettime(CLOCK_MONOTONIC, &ts1);
 
     /* Only measure and run PHY TX for DL slots */
@@ -547,7 +551,9 @@ int main(int argc, char **argv)
           n_pdsch++;
       }
 
+      start_meas(&gNB->gnb_tx_procedures_stats);
       phy_procedures_gNB_TX(gNB, &sched_rsp->DL_req, &sched_rsp->TX_req, &sched_rsp->UL_dci_req, frame, slot);
+      stop_meas(&gNB->gnb_tx_procedures_stats);
 
       clock_gettime(CLOCK_MONOTONIC, &ts2);
 
@@ -653,13 +659,10 @@ int main(int argc, char **argv)
     print_meas_row("      RLC data req", &cell->rlc_data_req, count);
 
     printf("  PHY TX:\n");
-    print_meas_row("  Total", &gNB->phy_proc_tx, count);
-    print_meas_row("    DCI generation", &gNB->dci_generation_stats, count);
+    print_meas_row("  Total", &gNB->gnb_tx_procedures_stats, count);
     print_meas_row("    DLSCH encoding", &gNB->dlsch_encoding_stats, count);
     print_meas_row("      LDPC encoding", &gNB->dlsch_ldpc_encode_stats, count);
-    print_meas_row("    scrambling", &gNB->dlsch_scrambling_stats, count);
-    print_meas_row("    DLSCH modulation", &gNB->dlsch_modulation_stats, count);
-    print_meas_row("    layer mapping", &gNB->dlsch_layer_mapping_stats, count);
+    print_meas_row("    DLSCH scrambling+modulation", &gNB->dlsch_modulation_stats, count);
     print_meas_row("    precoding", &gNB->dlsch_precoding_stats, count);
     print_meas_row("    resource mapping", &gNB->dlsch_resource_mapping_stats, count);
     printf("  ---------------------------------------------------------------------------\n");

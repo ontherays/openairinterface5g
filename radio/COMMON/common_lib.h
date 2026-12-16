@@ -147,34 +147,6 @@ typedef enum {
 /*! \brief defines the direction of each symbol. Int values intentional and
  * analogous to FAPI/FHI 7.2 */
 typedef enum { SYMBOL_DIR_DL = 0, SYMBOL_DIR_UL = 1, SYMBOL_DIR_GU = 2 } symbol_direction_t;
-/*! \brief Contains information about PRACH and Frame structure, for
- * initialization of split 7 radios which reuses the interface of split 8.
- */
-typedef struct split7_config {
-  /*! Common numerology */
-  int mu;
-  /*! PRACH index used for PRACH */
-  int prach_index;
-  /*! PRACH frequency start, from RRC's msg1-FrequencyStart */
-  int prach_freq_start;
-  /*! the TDD period length, if TDD indicated in parent struct */
-  int n_tdd_period;
-  /*! TDD frame structure, if TDD indicated */
-  struct {
-    symbol_direction_t sym_dir[14];
-  } slot_dirs[160];
-  /*! this is the exponent in 2^X for the FFT size */
-  uint16_t fftSize;
-
-  /*! this is the ceil of the exponent in 2^X for the prach FFT size */
-  uint16_t prach_fftSize;
-  // M-plane related parameters
-  uint16_t dl_k0[5];
-  uint16_t ul_k0[5];
-  uint16_t cp_prefix0;
-  uint16_t cp_prefix_other;
-
-} split7_config_t;
 
 /*! \brief RF frontend parameters set by application */
 typedef struct openair0_config {
@@ -183,7 +155,8 @@ typedef struct openair0_config {
   //! duplexing mode
   duplex_mode_t duplex_mode;
   //! number of downlink resource blocks
-  int num_rb_dl;  double sample_rate;
+  int num_rb_dl;
+  double sample_rate;
   //! flag to indicate that the device is doing mmapped DMA transfers
   int mmapped_dma;
   //! offset in samples between TX and RX paths
@@ -250,8 +223,6 @@ typedef struct openair0_config {
   int txfh_cores[OPENAIR0_MAX_ANTENNAS];
   //! select the GPIO control method
   gpio_control_t gpio_controller;
-  //! this interface is reused for split 7, so split 7 options provided below
-  split7_config_t split7;
 } openair0_config_t;
 extern openair0_config_t openair0_cfg_g[MAX_CARDS];
 
@@ -319,20 +290,31 @@ typedef struct {
   bool write_thread_exit;
 } openair0_thread_t;
 
-#define WRITE_QUEUE_SZ 20
+/* TX samples of the writers (TX threads, UEs sharing one RU) summed in a ring and sent in timestamp order.
+   Each nb_writers entry holds the number of writers that wrote the sample (RO_COUNT bits) and the burst
+   state requested by their flags (RO_ACTIVE/RO_START/RO_END). */
+#define RO_COUNT 0xffff
+#define RO_ACTIVE (1 << 16)
+#define RO_START (1 << 17)
+#define RO_END (1 << 18)
 typedef struct {
   bool initDone;
-  pthread_mutex_t mutex_write;
   pthread_mutex_t mutex_store;
-  openair0_timestamp_t nextTS;
-  struct {
-    bool active;
-    openair0_timestamp_t timestamp;
-    void **txp;
-    int nsamps;
-    int nbAnt;
-    int flags;
-  } queue[WRITE_QUEUE_SZ];
+  pthread_cond_t written; // signaled after each write
+  /* writers (one per UE sharing the RU): end of their last write, and absent when a flush waited in vain for them,
+     until they write again (a UE resynchronizing after a radio link failure does not write) */
+  int max_writers;
+  openair0_timestamp_t *writer_end;
+  bool *writer_absent;
+  int nb_absent;
+  openair0_timestamp_t nextTS; // first sample not sent yet
+  openair0_timestamp_t maxTS; // end of the most recent write
+  openair0_timestamp_t clearedTS; // the sample ring holds zeros from nextTS to clearedTS
+  int sz;
+  int min_write;
+  int nb_ant;
+  int *nb_writers;
+  void **ring;
 } re_order_t;
 
 /*!\brief structure holds the parameters to configure RF devices */
@@ -566,12 +548,16 @@ int load_lib(openair0_device_t *device, openair0_config_t *openair0_cfg, rau_typ
 typedef struct PHY_VARS_NR_UE_s PHY_VARS_NR_UE;
 typedef int (*nrue_ru_write_t)(PHY_VARS_NR_UE *UE, openair0_timestamp_t timestamp, void **txp, int nsamps, int nbAnt, int flags);
 
+/// txp NULL writes silence: the write is counted, no sample is added
+/// writer: index of the writer, in [0, nb_writers)
 int openair0_write_reorder_common(nrue_ru_write_t nrue_ru_write,
                                   PHY_VARS_NR_UE *UE,
                                   openair0_device_t *device,
                                   openair0_timestamp_t timestamp,
                                   void **txp,
                                   int nsamps,
+                                  int writer,
+                                  int nb_writers,
                                   int nbAnt,
                                   int flags);
 
@@ -581,6 +567,9 @@ const char *get_devname(int devtype);
 int openair0_device_load(openair0_device_t *device, openair0_config_t *openair0_cfg);
 /*! \brief Initialize transport protocol . It returns 0 if OK */
 int openair0_transport_load(openair0_device_t *device, openair0_config_t *openair0_cfg);
+
+/*! \brief Load the configured device library and return the address of symbol fname */
+void *load_transport_shlib(char *fname);
 
 /*! \brief Set RX frequencies
  * \param device the hardware to use
@@ -594,8 +583,21 @@ extern int read_recplayconfig(recplay_conf_t **recplay_conf, recplay_state_t **r
 /*! \brief store recorded iqs from memory to file. */
 extern void iqrecorder_end(openair0_device_t *device);
 
+void openair0_write_reorder_init(re_order_t *r, const openair0_config_t *openair0_cfg);
+void openair0_write_reorder_free(re_order_t *r);
 int openair0_write_reorder(openair0_device_t *device, openair0_timestamp_t timestamp, void **txp, int nsamps, int nbAnt, int flags);
 void openair0_write_reorder_clear_context(openair0_device_t *device);
+void openair0_write_reorder_flush_common(nrue_ru_write_t nrue_ru_write,
+                                         PHY_VARS_NR_UE *UE,
+                                         openair0_device_t *device,
+                                         int nb_writers,
+                                         int nbAnt,
+                                         openair0_timestamp_t force_until,
+                                         int wait_ms);
+
+/// number of elements of a ring of at least nb elements of elem_size bytes, a whole number of pages
+int ring_elements(int nb, int elem_size);
+void *create_ring(int sz_bytes);
 /**@}*/
 
 #ifdef __cplusplus

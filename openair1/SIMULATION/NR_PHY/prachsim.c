@@ -16,7 +16,7 @@
 #include "PHY/defs_nr_UE.h"
 #include "PHY/INIT/nr_phy_init.h"
 #include "PHY/MODULATION/nr_modulation.h"
-#include "PHY/NR_TRANSPORT/nr_transport_common_proto.h"
+#include "PHY/nr_phy_common/inc/nr_prach.h"
 #include "PHY/NR_TRANSPORT/nr_transport_proto.h"
 #include "PHY/NR_UE_TRANSPORT/nr_transport_proto_ue.h"
 #include "nr_unitary_defs.h"
@@ -103,7 +103,8 @@ int main(int argc, char **argv){
   SCM_t channel_model = Rayleigh1;
 
   if ((uniqCfg = load_configmodule(argc, argv, CONFIG_ENABLECMDLINEONLY)) == 0) {
-    exit_fun("[SOFTMODEM] Error, configuration module init failed\n");
+    fprintf(stderr, "configuration module init failed\n");
+    return -1;
   }
 
   randominit();
@@ -389,6 +390,7 @@ int main(int argc, char **argv){
          frame_parms->frame_type == FDD ? "FDD" : "TDD",
          frame_parms->freq_range == FR1 ? "FR1" : "FR2");
 
+  ru->sl_ahead = 6;
   ru->nr_frame_parms = frame_parms;
   ru->if_south       = LOCAL_RF;
   ru->nb_tx          = n_tx;
@@ -690,12 +692,12 @@ int main(int argc, char **argv){
 
         for (l = 0; l < frame_parms->symbols_per_slot; l++) {
           for (aa = 0; aa < frame_parms->nb_antennas_rx; aa++) {
-            nr_symbol_fep_ul(frame_parms,
-                             (c16_t *)ru->common.rxdata[aa],
-                             (c16_t *)&ru->common.rxdataF[aa][frame_parms->ofdm_symbol_size * l],
-                             l,
-                             slot,
-                             ru->N_TA_offset);
+            nr_symbol_fep_ul_shifted(frame_parms,
+                                     (c16_t *)ru->common.rxdata[aa],
+                                     (c16_t *)&ru->common.rxdataF[aa][frame_parms->ofdm_symbol_size * l],
+                                     l,
+                                     slot,
+                                     ru->N_TA_offset);
           }
         }
 

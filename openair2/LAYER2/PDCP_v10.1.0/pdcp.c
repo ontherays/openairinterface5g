@@ -101,9 +101,6 @@ pdcp_stats_t              eNB_pdcp_stats[NUMBER_OF_eNB_MAX];
 
 static pdcp_mbms_t               pdcp_mbms_array_ue[MAX_MOBILES_PER_ENB][LTE_maxServiceCount][LTE_maxSessionPerPMCH];   // some constants from openair2/RRC/LTE/MESSAGES/asn1_constants.h
 static pdcp_mbms_t               pdcp_mbms_array_eNB[NUMBER_OF_eNB_MAX][LTE_maxServiceCount][LTE_maxSessionPerPMCH]; // some constants from openair2/RRC/LTE/MESSAGES/asn1_constants.h
-static sdu_size_t             pdcp_input_sdu_remaining_size_to_read;
-static sdu_size_t             pdcp_output_header_bytes_to_write;
-static sdu_size_t             pdcp_output_sdu_bytes_to_write;
 notifiedFIFO_t         pdcp_sdu_list;
 
 void pdcp_free(void *pdcp_pP);
@@ -549,7 +546,6 @@ bool pdcp_data_req(protocol_ctxt_t  *ctxt_pP,
   return ret;
 }
 
-
 //-----------------------------------------------------------------------------
 bool pdcp_data_ind(const protocol_ctxt_t *const ctxt_pP,
                    const srb_flag_t srb_flagP,
@@ -976,7 +972,7 @@ bool pdcp_data_ind(const protocol_ctxt_t *const ctxt_pP,
       uint8_t *gtp_buf = sdu_buffer_pP + payload_offset;
       size_t gtp_len = sdu_buffer_sizeP - payload_offset;
       LOG_D(PDCP, "Sending packet to GTP  ue %lx rab %ld len %ld\n", ue_id, rb_id + 4, gtp_len);
-      gtpv1uSendDirect(INSTANCE_DEFAULT, ue_id, rb_id + 4, gtp_buf, gtp_len, false, false);
+      gtpv1uSendDirect(INSTANCE_DEFAULT, ue_id, rb_id + 4, gtp_buf, gtp_len, false, false, false, 0);
       packet_forwarded = true;
     }
   } else {
@@ -2243,9 +2239,6 @@ void pdcp_layer_init(void)
 
 #endif
   LOG_I(PDCP, "PDCP layer has been initialized\n");
-  pdcp_output_sdu_bytes_to_write=0;
-  pdcp_output_header_bytes_to_write=0;
-  pdcp_input_sdu_remaining_size_to_read=0;
   memset(pdcp_enb, 0, sizeof(pdcp_enb_t));
   memset(Pdcp_stats_tx_window_ms, 0, sizeof(Pdcp_stats_tx_window_ms));
   memset(Pdcp_stats_rx_window_ms, 0, sizeof(Pdcp_stats_rx_window_ms));

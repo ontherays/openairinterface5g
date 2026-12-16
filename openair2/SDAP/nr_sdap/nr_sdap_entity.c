@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <time.h>
 #include <unistd.h>
 #include "T.h"
 #include "assertions.h"
@@ -110,6 +111,24 @@ void nr_pdcp_submit_sdap_ctrl_pdu(ue_id_t ue_id, int sdap_ctrl_pdu_drb, nr_sdap_
   return;
 }
 
+/** @brief Rate-limit PDCP refuse logs */
+static void sdap_log_pdcp_refused(void)
+{
+  static unsigned int refused_count = 0;
+  static uint64_t t_log_refused_ms = 0;
+  struct timespec ts;
+  uint64_t now_ms;
+
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  now_ms = ts.tv_sec * 1000ULL + ts.tv_nsec / 1000000ULL;
+  if (refused_count != 0 && now_ms > t_log_refused_ms + 1280) { /* 1280 ms */
+    LOG_W(SDAP, "PDCP refused PDU (%u times)\n", refused_count);
+    refused_count = 0;
+    t_log_refused_ms = now_ms;
+  }
+  refused_count++;
+}
+
 static bool nr_sdap_tx_entity(nr_sdap_entity_t *entity,
                               protocol_ctxt_t *ctxt_p,
                               const srb_flag_t srb_flag,
@@ -142,7 +161,8 @@ static bool nr_sdap_tx_entity(nr_sdap_entity_t *entity,
   const int drb_id = map->drb_id;
   const int drb_role = map->entity_role;
 
-  sdap_ul_tx = drb_role & SDAP_UL_TX;
+  const bool sdap_sl_tx = drb_role & SDAP_SL_TX;
+  sdap_ul_tx = drb_role & (SDAP_UL_TX | SDAP_SL_TX);
   sdap_dl_tx = drb_role & SDAP_DL_TX;
   LOG_D(SDAP, "TX - QFI: %u is mapped to DRB ID: %d\n", qfi, drb_id);
 
@@ -159,8 +179,8 @@ static bool nr_sdap_tx_entity(nr_sdap_entity_t *entity,
                                sourceL2Id,
                                destinationL2Id);
 
-    if(!ret)
-      LOG_E(SDAP, "%s:%d:%s: PDCP refused PDU\n", __FILE__, __LINE__, __FUNCTION__);
+    if (!ret)
+      sdap_log_pdcp_refused();
 
     return ret;
   }
@@ -215,7 +235,8 @@ static bool nr_sdap_tx_entity(nr_sdap_entity_t *entity,
     nr_sdap_ul_hdr_t sdap_hdr;
     sdap_hdr.QFI = hdr_qfi;
     sdap_hdr.R = 0;
-    sdap_hdr.DC = rqi;
+    // TS 37.324 section 6.2.2.4: SL uses the UL header layout with PQFI in place of QFI.
+    sdap_hdr.DC = sdap_sl_tx ? SDAP_HDR_UL_DATA_PDU : rqi;
     /* Add the SDAP UL Header to the buffer */
     memcpy(&sdap_buf[0], &sdap_hdr, SDAP_HDR_LENGTH);
     memcpy(&sdap_buf[SDAP_HDR_LENGTH], sdu_buffer, sdu_buffer_size);
@@ -242,8 +263,8 @@ static bool nr_sdap_tx_entity(nr_sdap_entity_t *entity,
                              sourceL2Id,
                              destinationL2Id);
 
-  if(!ret)
-    LOG_E(SDAP, "%s:%d:%s: PDCP refused PDU\n", __FILE__, __LINE__, __FUNCTION__);
+  if (!ret)
+    sdap_log_pdcp_refused();
 
   return ret;
 }
@@ -318,7 +339,7 @@ nr_sdap_rx_entity(nr_sdap_entity_t *entity, int drb_id, int is_gnb, int pdusessi
       /* N3-U tunnel with no SDAP header: no QFI marking */
       DevAssert(qfi == -1);
       LOG_D(SDAP, "UL SDAP->GTP: ue=%lu pdu_session=%d payload_len=%d\n", ue_id, pdusession_id, size);
-      gtpv1uSendDirect(*N3GTPUInst, ue_id, pdusession_id, (uint8_t *)buf, size, false, false);
+      gtpv1uSendDirect(*N3GTPUInst, ue_id, pdusession_id, (uint8_t *)buf, size, false, false, false, 0);
     }
   } else { //nrUE
     /*
@@ -327,7 +348,12 @@ nr_sdap_rx_entity(nr_sdap_entity_t *entity, int drb_id, int is_gnb, int pdusessi
      * if the DRB from which this SDAP data PDU is received is configured by RRC with the presence of SDAP header.
      */
     int offset = 0;
-    if (sdap_header_rx) { // DL Data/Control PDU with SDAP header
+    if (drb_role & SDAP_SL_RX) {
+      // TS 37.324 section 5.2.4: SL reception does not perform DL reflective mapping.
+      if (size <= SDAP_HDR_LENGTH || !((uint8_t)buf[0] & SDAP_BITMASK_DC))
+        return;
+      offset = SDAP_HDR_LENGTH;
+    } else if (sdap_header_rx) { // DL Data/Control PDU with SDAP header
       offset = SDAP_HDR_LENGTH;
       /*
        * TS 37.324 5.2 Data transfer
@@ -518,7 +544,7 @@ static void nr_sdap_ue_control_pdu_config(nr_sdap_entity_t *entity, const ue_id_
       entity->sdap_submit_ctrl_pdu(ue_id, sdap_ctrl_pdu_drb, sdap_ctrl_pdu);
     }
     /* the stored UL QFI to DRB mapping rule is different from the configured one and has UL SDAP header */
-    bool ul_sdap_header = (entity->qfi2drb_table[qfi].entity_role & SDAP_UL_TX) != 0;
+    bool ul_sdap_header = (entity->qfi2drb_table[qfi].entity_role & (SDAP_UL_TX | SDAP_SL_TX)) != 0;
     if (entity->qfi2drb_table[qfi].drb_id != sdap->drb_id && ul_sdap_header) {
       // construct an end-marker control PDU (6.2.3 TS 37.324)
       nr_sdap_ul_hdr_t sdap_ctrl_pdu = entity->sdap_construct_ctrl_pdu(qfi);

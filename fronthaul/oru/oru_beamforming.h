@@ -12,8 +12,8 @@ extern "C" {
 #endif
 
 #define ORU_CODEBOOK_MAX_BEAMS 64
-#define ORU_CODEBOOK_MAX_NB_TX 8
-#define ORU_CODEBOOK_MAX_STREAMS 4
+#define ORU_CODEBOOK_MAX_NB_TX 64 // TXRUs: up to a 64T64R mMIMO RU
+#define ORU_CODEBOOK_MAX_STREAMS 16 // fronthaul streams: 16 DL layers for cuBB mMIMO
 
 typedef struct {
   int nb_fh_streams;
@@ -43,9 +43,9 @@ void combine_dl_streams(c16_t **txDataF,
                         c16_t rotation);
 
 // UL Rx beamforming: combine per-antenna FFT output into one beam stream over bins [k0, k0 + nk),
-// out[k] = sum_a conj(w[beam][a][stream]) * fft_data[a][k]. The codebook holds transmit weights: a
-// UE in the direction of DL beam w is received through a channel proportional to w, so the matched
-// receive combiner for the same beam is w^H. Bins outside the range are left untouched.
+// out[k] = sum_a w[beam][a][stream] * fft_data[a][k]. The codebook holds transmit weights: DL beam w
+// reaches a UE with channel h when w is proportional to conj(h), and the UL channel is the same h, so
+// the matched receive combiner for the same beam is w itself. Bins outside the range are left untouched.
 void combine_ul_beam_fd(const c16_t *const rxdataF[],
                         int nb_rx,
                         int k0,
@@ -55,13 +55,11 @@ void combine_ul_beam_fd(const c16_t *const rxdataF[],
                         int stream_id,
                         c16_t *out);
 
-// combine_ul_beam_fd() over just the PRBs [start_prb, start_prb + num_prb) of an nbins-wide band,
-// with out and fft_data in unshifted FFT layout (fft_size bins). Contiguous RE c sits at bin
-// c < nbins / 2 ? fft_size - nbins / 2 + c : c - nbins / 2 (the inverse of fftshift()), so the range
-// covers at most two bin segments. The range is clamped to the band; other bins are left untouched.
+// combine_ul_beam_fd() over just the PRBs [start_prb, start_prb + num_prb) of an nbins-wide band, with out and
+// fft_data in the fftshifted layout of the band (contiguous RE c at index c). The range is clamped to the band;
+// other entries are left untouched.
 void combine_ul_beam_prbs(const c16_t *const fft_data[],
                           int nb_rx,
-                          int fft_size,
                           int nbins,
                           int start_prb,
                           int num_prb,

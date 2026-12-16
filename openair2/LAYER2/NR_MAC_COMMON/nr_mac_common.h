@@ -158,6 +158,21 @@ typedef enum {
   pusch_len2 = 2
 } pusch_maxLength_t;
 
+typedef struct NR_mac_dir_stats {
+  uint64_t lc_bytes[64];
+  uint64_t rounds[8];
+  uint64_t errors;
+  uint64_t total_bytes;
+  uint32_t current_bytes;
+  uint64_t total_sdu_bytes;
+  uint32_t total_rbs;
+  uint32_t total_rbs_retx;
+  uint32_t num_mac_sdu;
+  uint32_t current_rbs;
+  uint64_t prev_sdu_bytes;
+  frame_t last_goodput_frame;
+} NR_mac_dir_stats_t;
+
 typedef struct {
   uint16_t bwpStart;
   uint16_t bwpSize;
@@ -299,6 +314,12 @@ uint32_t nr_get_code_rate_dl(uint8_t Imcs, uint8_t table_idx);
 /** \brief Computes Q based on I_MCS PDSCH and table_idx for uplink. Implements MCS Tables from 38.214. */
 uint8_t nr_get_Qm_ul(uint8_t Imcs, uint8_t table_idx);
 uint32_t nr_get_code_rate_ul(uint8_t Imcs, uint8_t table_idx);
+
+uint32_t nr_compute_tbs_sl(uint16_t Qm,
+                           uint16_t R,
+                           uint16_t nb_re,
+                           uint8_t Nl);
+
 int srs_binomial_sum(int count, int Lmax);
 int srs_codebook_nb_res(NR_SRS_Config_t *srs_config);
 int srs_non_codebook_nb_res(NR_SRS_Config_t *srs_config);
@@ -387,6 +408,18 @@ bool set_ul_ptrs_values(NR_PTRS_UplinkConfig_t *ul_ptrs_config,
 long get_transformPrecoding(const NR_UE_UL_BWP_t *current_UL_BWP, nr_dci_format_t dci_format, uint8_t configuredGrant);
 
 void compute_csi_bitlen(const NR_CSI_MeasConfig_t *csi_MeasConfig, nr_csi_report_t *csi_report_template);
+
+/// Pack i_1,1, i_1,2, i_1,3 into the PMI X1 field (i_1,1 first, TS 38.212 Table 6.3.1.1.2-1), each with its width for
+/// rank ri + 1; bits beyond a field's width are dropped
+uint16_t nr_pack_pmi_x1(const CSI_Meas_bitlen_t *bitlen, int ri, uint8_t i_1_1, uint8_t i_1_2, uint8_t i_1_3);
+
+/// RI field of a CSI report for rank ri + 1: index of the rank among the ranks allowed by ri_restriction, in
+/// increasing order (TS 38.212 Section 6.3.1.1.2)
+uint8_t nr_ri_index(uint8_t ri_restriction, int ri);
+
+/// inverse of nr_ri_index(): rank - 1 of RI field ri_index, -1 if out of range; with a single allowed rank the RI
+/// field is absent (0 bits) and ri_index 0 gives that rank; no restriction (0) is treated as rank 1 only
+int nr_ri_from_index(uint8_t ri_restriction, int ri_index);
 
 uint16_t nr_get_csi_bitlen(nr_csi_report_t *csi_report);
 
